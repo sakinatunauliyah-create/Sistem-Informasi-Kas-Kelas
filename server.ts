@@ -1,0 +1,1449 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import dotenv from 'dotenv';
+import type {
+  BillingCycle,
+  ClassSettings,
+  DuesPeriod,
+  Member,
+  Transaction,
+  TransactionKind,
+  UserPublic,
+  UserRole,
+} from './src/types.ts';
+
+dotenv.config();
+
+interface StoredUser {
+  id: string;
+  username: string;
+  fullName: string;
+  role: UserRole;
+  passwordHash: string;
+  createdAt: string;
+}
+
+interface KasinDatabase {
+  settings: ClassSettings;
+  periods: DuesPeriod[];
+  members: Member[];
+  transactions: Transaction[];
+  users: StoredUser[];
+}
+
+interface TokenPayload {
+  uid: string;
+  username: string;
+  fullName: string;
+  role: UserRole;
+  exp: number;
+}
+
+interface AuthenticatedRequest extends Request {
+  auth?: TokenPayload;
+}
+
+const PORT = Number(process.env.PORT) || 3000;
+const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DB_FILE = path.resolve(DATA_DIR, 'kasin-db.json');
+
+const INCOME_CATEGORY_SET = new Set([
+  'Sumbangan Sukarela',
+  'Dana Tambahan Kegiatan',
+  'Pemasukan Lainnya',
+]);
+
+const EXPENSE_CATEGORY_SET = new Set([
+  'Perlengkapan Kelas',
+  'Kebersihan Kelas',
+  'Konsumsi Kegiatan',
+  'Acara / Kegiatan Bersama',
+  'Pengeluaran Lainnya',
+]);
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function constantTimeStringMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function signToken(payload: TokenPayload): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifyToken(token: string): TokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  if (!encoded || !sig) return null;
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(encoded)
+    .digest('base64url');
+  if (!constantTimeStringMatch(sig, expectedSig)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as TokenPayload;
+    if (!parsed || typeof parsed.exp !== 'number' || Date.now() > parsed.exp) {
+      return null;
+    }
+    if (parsed.role !== 'bendahara' && parsed.role !== 'anggota') {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function toPublicUser(user: StoredUser): UserPublic {
+  return {
+    id: user.id,
+    username: user.username,
+    fullName: user.fullName,
+    role: user.role,
+    createdAt: user.createdAt,
+  };
+}
+
+function buildSeedDatabase(): KasinDatabase {
+  const now = '2026-10-01T08:00:00.000Z';
+
+  const periods: DuesPeriod[] = [
+    {
+      id: 'per-2026-10',
+      label: 'Oktober 2026',
+      cycle: 'bulanan',
+      startDate: '2026-10-01',
+      endDate: '2026-10-31',
+      duesAmount: 10000,
+      createdAt: now,
+    },
+    {
+      id: 'per-2026-11',
+      label: 'November 2026',
+      cycle: 'bulanan',
+      startDate: '2026-11-01',
+      endDate: '2026-11-30',
+      duesAmount: 10000,
+      createdAt: '2026-11-01T08:00:00.000Z',
+    },
+    {
+      id: 'per-2026-12',
+      label: 'Desember 2026',
+      cycle: 'bulanan',
+      startDate: '2026-12-01',
+      endDate: '2026-12-31',
+      duesAmount: 10000,
+      createdAt: '2026-12-01T08:00:00.000Z',
+    },
+  ];
+
+  const memberNames = [
+    'Aditya Pratama',
+    'Aisyah Putri Maharani',
+    'Bagas Kurniawan',
+    'Citra Dewi Lestari',
+    'Dimas Saputra',
+    'Eka Wulandari',
+    'Fajar Nugroho',
+    'Gita Permata Sari',
+    'Hendra Wijaya',
+    'Indah Kusuma',
+    'Kevin Ramadhan',
+    'Laila Nurhaliza',
+    'Muhammad Rizky',
+    'Nadia Azzahra',
+    'Rafaela Sintia',
+  ];
+
+  const members: Member[] = memberNames.map((name, idx) => ({
+    id: `mem-${String(idx + 1).padStart(3, '0')}`,
+    memberNumber: String(idx + 1).padStart(3, '0'),
+    fullName: name,
+    createdAt: now,
+  }));
+
+  const transactions: Transaction[] = [];
+
+  // November 2026: first 12 members paid full, 3 paid partial
+  members.forEach((m, idx) => {
+    const amount = idx < 12 ? 10000 : 5000;
+    const day = String((idx % 10) + 3).padStart(2, '0');
+    transactions.push({
+      id: `tx-nov-${m.memberNumber}`,
+      date: `2026-11-${day}`,
+      kind: 'pemasukan',
+      category: 'Iuran Kas',
+      amount,
+      description: `Pembayaran iuran November 2026 (${amount === 10000 ? 'Lunas' : 'Cicilan ke-1'})`,
+      isDuesPayment: true,
+      memberId: m.id,
+      memberNumber: m.memberNumber,
+      memberName: m.fullName,
+      periodId: 'per-2026-11',
+      periodLabel: 'November 2026',
+      createdBy: 'Bendahara',
+      createdAt: `2026-11-${day}T09:00:00.000Z`,
+      updatedAt: `2026-11-${day}T09:00:00.000Z`,
+    });
+  });
+
+  // December 2026: 001-008 Lunas, 009-010 Belum Lunas (5000), 011-015 Belum Membayar
+  members.slice(0, 8).forEach((m, idx) => {
+    const day = String(idx + 1).padStart(2, '0');
+    transactions.push({
+      id: `tx-dec-${m.memberNumber}`,
+      date: `2026-12-${day}`,
+      kind: 'pemasukan',
+      category: 'Iuran Kas',
+      amount: 10000,
+      description: 'Pembayaran iuran Desember 2026',
+      isDuesPayment: true,
+      memberId: m.id,
+      memberNumber: m.memberNumber,
+      memberName: m.fullName,
+      periodId: 'per-2026-12',
+      periodLabel: 'Desember 2026',
+      createdBy: 'Bendahara',
+      createdAt: `2026-12-${day}T09:30:00.000Z`,
+      updatedAt: `2026-12-${day}T09:30:00.000Z`,
+    });
+  });
+
+  members.slice(8, 10).forEach((m, idx) => {
+    const day = String(idx + 5).padStart(2, '0');
+    transactions.push({
+      id: `tx-dec-${m.memberNumber}`,
+      date: `2026-12-${day}`,
+      kind: 'pemasukan',
+      category: 'Iuran Kas',
+      amount: 5000,
+      description: 'Pembayaran sebagian iuran Desember 2026',
+      isDuesPayment: true,
+      memberId: m.id,
+      memberNumber: m.memberNumber,
+      memberName: m.fullName,
+      periodId: 'per-2026-12',
+      periodLabel: 'Desember 2026',
+      createdBy: 'Bendahara',
+      createdAt: `2026-12-${day}T10:15:00.000Z`,
+      updatedAt: `2026-12-${day}T10:15:00.000Z`,
+    });
+  });
+
+  // Additional non-dues income
+  transactions.push(
+    {
+      id: 'tx-inc-001',
+      date: '2026-11-18',
+      kind: 'pemasukan',
+      category: 'Dana Tambahan Kegiatan',
+      amount: 75000,
+      description: 'Keuntungan bazar makanan kelas saat pekan kreativitas',
+      isDuesPayment: false,
+      createdBy: 'Bendahara',
+      createdAt: '2026-11-18T14:00:00.000Z',
+      updatedAt: '2026-11-18T14:00:00.000Z',
+    },
+    {
+      id: 'tx-inc-002',
+      date: '2026-12-03',
+      kind: 'pemasukan',
+      category: 'Sumbangan Sukarela',
+      amount: 50000,
+      description: 'Sumbangan sukarela wali kelas untuk perlengkapan kelas',
+      isDuesPayment: false,
+      createdBy: 'Bendahara',
+      createdAt: '2026-12-03T11:00:00.000Z',
+      updatedAt: '2026-12-03T11:00:00.000Z',
+    }
+  );
+
+  // Sample expenses
+  transactions.push(
+    {
+      id: 'tx-exp-001',
+      date: '2026-11-14',
+      kind: 'pengeluaran',
+      category: 'Kebersihan Kelas',
+      amount: 35000,
+      description: 'Pembelian sapu ijuk, kain pel, dan cairan pembersih lantai',
+      isDuesPayment: false,
+      createdBy: 'Bendahara',
+      createdAt: '2026-11-14T13:20:00.000Z',
+      updatedAt: '2026-11-14T13:20:00.000Z',
+    },
+    {
+      id: 'tx-exp-002',
+      date: '2026-11-25',
+      kind: 'pengeluaran',
+      category: 'Perlengkapan Kelas',
+      amount: 45000,
+      description: 'Pembelian 4 spidol papan tulis, tinta isi ulang, dan penghapus',
+      isDuesPayment: false,
+      createdBy: 'Bendahara',
+      createdAt: '2026-11-25T15:10:00.000Z',
+      updatedAt: '2026-11-25T15:10:00.000Z',
+    },
+    {
+      id: 'tx-exp-003',
+      date: '2026-12-05',
+      kind: 'pengeluaran',
+      category: 'Konsumsi Kegiatan',
+      amount: 60000,
+      description: 'Air mineral gelas dan snack rapat persiapan ujian semester',
+      isDuesPayment: false,
+      createdBy: 'Bendahara',
+      createdAt: '2026-12-05T16:00:00.000Z',
+      updatedAt: '2026-12-05T16:00:00.000Z',
+    }
+  );
+
+  return {
+    settings: {
+      className: 'XI IPA 2',
+      academicYear: '2026/2027',
+      initialBalance: 150000,
+      duesAmount: 10000,
+      billingCycle: 'bulanan',
+      activePeriodId: 'per-2026-12',
+    },
+    periods,
+    members,
+    transactions,
+    users: [],
+  };
+}
+
+function loadDatabase(): KasinDatabase {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(DB_FILE)) {
+    const seeded = buildSeedDatabase();
+    saveDatabase(seeded);
+    return seeded;
+  }
+  const raw = fs.readFileSync(DB_FILE, 'utf8');
+  return JSON.parse(raw) as KasinDatabase;
+}
+
+function saveDatabase(db: KasinDatabase): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  const tmpFile = path.resolve(DATA_DIR, `kasin-db.json.${process.pid}.tmp`);
+  if (!tmpFile.startsWith(DATA_DIR + path.sep)) {
+    throw new Error('Invalid database path');
+  }
+  fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), 'utf8');
+  fs.renameSync(tmpFile, DB_FILE);
+}
+
+let db: KasinDatabase = loadDatabase();
+
+function hasEnvPasscodes(): { bendahara: string; anggota: string; configured: boolean } {
+  const bendahara = process.env.BENDAHARA_PASSCODE?.trim() || '';
+  const anggota = process.env.ANGGOTA_PASSCODE?.trim() || '';
+  return {
+    bendahara,
+    anggota,
+    configured: bendahara.length > 0,
+  };
+}
+
+function isValidDateString(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  return /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+function parsePositiveAmount(value: unknown): number | null {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return Math.round(num);
+}
+
+function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Sesi tidak valid. Silakan masuk terlebih dahulu.' });
+    return;
+  }
+  const token = authHeader.slice(7).trim();
+  const payload = verifyToken(token);
+  if (!payload) {
+    res.status(401).json({ error: 'Sesi telah berakhir. Silakan masuk kembali.' });
+    return;
+  }
+  req.auth = payload;
+  next();
+}
+
+function requireBendahara(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  if (!req.auth || req.auth.role !== 'bendahara') {
+    res.status(403).json({
+      error: 'Akses ditolak. Hanya Bendahara yang dapat mengelola atau mengubah data.',
+    });
+    return;
+  }
+  next();
+}
+
+async function createApp(): Promise<void> {
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
+
+  // --- Auth Status & First-Run Setup ---
+  app.get('/api/auth/status', (_req: Request, res: Response) => {
+    const envPass = hasEnvPasscodes();
+    const hasClaimedBendahara = db.users.some((u) => u.role === 'bendahara');
+    res.json({
+      needsBootstrap: !envPass.configured && !hasClaimedBendahara,
+      hasEnvPasscode: envPass.configured,
+    });
+  });
+
+  app.post('/api/auth/bootstrap', (req: Request, res: Response) => {
+    const envPass = hasEnvPasscodes();
+    const hasClaimedBendahara = db.users.some((u) => u.role === 'bendahara');
+    if (envPass.configured || hasClaimedBendahara) {
+      res.status(409).json({
+        error: 'Akun awal sudah diaktifkan. Silakan masuk menggunakan kredensial Anda.',
+      });
+      return;
+    }
+
+    const body = req.body as {
+      bendaharaName?: string;
+      bendaharaPassword?: string;
+      anggotaName?: string;
+      anggotaPassword?: string;
+    };
+
+    const bendaharaName = (body.bendaharaName || 'Bendahara Kelas').trim();
+    const bendaharaPassword = body.bendaharaPassword || '';
+    const anggotaName = (body.anggotaName || 'Anggota Kelas').trim();
+    const anggotaPassword = body.anggotaPassword || '';
+
+    if (bendaharaPassword.length < 6) {
+      res.status(400).json({ error: 'Kata sandi Bendahara minimal 6 karakter.' });
+      return;
+    }
+    if (anggotaPassword && anggotaPassword.length < 6) {
+      res.status(400).json({ error: 'Kata sandi Anggota minimal 6 karakter.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const bendaharaUser: StoredUser = {
+      id: `usr-${crypto.randomUUID()}`,
+      username: 'bendahara',
+      fullName: bendaharaName,
+      role: 'bendahara',
+      passwordHash: hashPassword(bendaharaPassword),
+      createdAt: now,
+    };
+
+    const nextUsers: StoredUser[] = [bendaharaUser];
+    if (anggotaPassword.length >= 6) {
+      nextUsers.push({
+        id: `usr-${crypto.randomUUID()}`,
+        username: 'anggota',
+        fullName: anggotaName,
+        role: 'anggota',
+        passwordHash: hashPassword(anggotaPassword),
+        createdAt: now,
+      });
+    }
+
+    db.users.push(...nextUsers);
+    saveDatabase(db);
+
+    const payload: TokenPayload = {
+      uid: bendaharaUser.id,
+      username: bendaharaUser.username,
+      fullName: bendaharaUser.fullName,
+      role: bendaharaUser.role,
+      exp: Date.now() + 24 * 60 * 60 * 1000,
+    };
+
+    res.status(201).json({
+      token: signToken(payload),
+      user: toPublicUser(bendaharaUser),
+    });
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    const body = req.body as { username?: string; password?: string };
+    const username = (body.username || '').trim().toLowerCase();
+    const password = body.password || '';
+
+    if (!username || !password) {
+      res.status(400).json({ error: 'Username dan kata sandi wajib diisi.' });
+      return;
+    }
+
+    const envPass = hasEnvPasscodes();
+    if (envPass.configured && username === 'bendahara') {
+      if (constantTimeStringMatch(password, envPass.bendahara)) {
+        const user: UserPublic = {
+          id: 'env-bendahara',
+          username: 'bendahara',
+          fullName: 'Bendahara Kelas',
+          role: 'bendahara',
+          createdAt: new Date().toISOString(),
+        };
+        const token = signToken({
+          uid: user.id,
+          username: user.username,
+          fullName: user.fullName,
+          role: user.role,
+          exp: Date.now() + 24 * 60 * 60 * 1000,
+        });
+        res.json({ token, user });
+        return;
+      }
+      res.status(401).json({ error: 'Username atau kata sandi salah.' });
+      return;
+    }
+
+    if (envPass.anggota && username === 'anggota') {
+      if (constantTimeStringMatch(password, envPass.anggota)) {
+        const user: UserPublic = {
+          id: 'env-anggota',
+          username: 'anggota',
+          fullName: 'Anggota Kelas',
+          role: 'anggota',
+          createdAt: new Date().toISOString(),
+        };
+        const token = signToken({
+          uid: user.id,
+          username: user.username,
+          fullName: user.fullName,
+          role: user.role,
+          exp: Date.now() + 24 * 60 * 60 * 1000,
+        });
+        res.json({ token, user });
+        return;
+      }
+      res.status(401).json({ error: 'Username atau kata sandi salah.' });
+      return;
+    }
+
+    const found = db.users.find((u) => u.username.toLowerCase() === username);
+    if (!found || !verifyPassword(password, found.passwordHash)) {
+      res.status(401).json({ error: 'Username atau kata sandi salah.' });
+      return;
+    }
+
+    const token = signToken({
+      uid: found.id,
+      username: found.username,
+      fullName: found.fullName,
+      role: found.role,
+      exp: Date.now() + 24 * 60 * 60 * 1000,
+    });
+
+    res.json({
+      token,
+      user: toPublicUser(found),
+    });
+  });
+
+  app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const auth = req.auth!;
+    if (auth.uid.startsWith('env-')) {
+      res.status(400).json({
+        error: 'Akun yang dikelola melalui environment variable tidak dapat diubah dari halaman ini.',
+      });
+      return;
+    }
+
+    const body = req.body as { currentPassword?: string; newPassword?: string; fullName?: string };
+    const found = db.users.find((u) => u.id === auth.uid);
+    if (!found) {
+      res.status(404).json({ error: 'Akun tidak ditemukan.' });
+      return;
+    }
+
+    if (body.fullName && body.fullName.trim().length > 0) {
+      found.fullName = body.fullName.trim();
+    }
+
+    if (body.newPassword) {
+      if (!body.currentPassword || !verifyPassword(body.currentPassword, found.passwordHash)) {
+        res.status(400).json({ error: 'Kata sandi saat ini tidak sesuai.' });
+        return;
+      }
+      if (body.newPassword.length < 6) {
+        res.status(400).json({ error: 'Kata sandi baru minimal 6 karakter.' });
+        return;
+      }
+      found.passwordHash = hashPassword(body.newPassword);
+    }
+
+    saveDatabase(db);
+    res.json({ user: toPublicUser(found) });
+  });
+
+  // --- Application State (Both Bendahara & Anggota can read) ---
+  app.get('/api/state', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const auth = req.auth!;
+    const currentUserRecord = db.users.find((u) => u.id === auth.uid);
+    const user: UserPublic = currentUserRecord
+      ? toPublicUser(currentUserRecord)
+      : {
+          id: auth.uid,
+          username: auth.username,
+          fullName: auth.fullName,
+          role: auth.role,
+          createdAt: new Date().toISOString(),
+        };
+
+    const sortedMembers = [...db.members].sort((a, b) =>
+      a.memberNumber.localeCompare(b.memberNumber, 'id', { numeric: true })
+    );
+    const sortedTransactions = [...db.transactions].sort((a, b) => {
+      if (b.date !== a.date) return b.date.localeCompare(a.date);
+      return b.createdAt.localeCompare(a.createdAt);
+    });
+    const sortedPeriods = [...db.periods].sort((a, b) => b.startDate.localeCompare(a.startDate));
+
+    res.json({
+      user,
+      settings: db.settings,
+      periods: sortedPeriods,
+      members: sortedMembers,
+      transactions: sortedTransactions,
+      users: auth.role === 'bendahara' ? db.users.map(toPublicUser) : undefined,
+    });
+  });
+
+  // --- Member CRUD (Bendahara Only) ---
+  app.post('/api/members', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as { memberNumber?: string; fullName?: string };
+    const memberNumber = (body.memberNumber || '').trim();
+    const fullName = (body.fullName || '').trim();
+
+    if (!memberNumber || !fullName) {
+      res.status(400).json({ error: 'Nomor anggota dan nama lengkap wajib diisi.' });
+      return;
+    }
+
+    const duplicate = db.members.some(
+      (m) => m.memberNumber.toLowerCase() === memberNumber.toLowerCase()
+    );
+    if (duplicate) {
+      res.status(409).json({ error: `Nomor anggota "${memberNumber}" sudah terdaftar.` });
+      return;
+    }
+
+    const newMember: Member = {
+      id: `mem-${crypto.randomUUID()}`,
+      memberNumber,
+      fullName,
+      createdAt: new Date().toISOString(),
+    };
+    db.members.push(newMember);
+    saveDatabase(db);
+    res.status(201).json(newMember);
+  });
+
+  app.post('/api/members/batch', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as { names?: string[] };
+    const rawNames = Array.isArray(body.names) ? body.names : [];
+    const cleaned = rawNames
+      .map((n) => (typeof n === 'string' ? n.trim() : ''))
+      .filter((n) => n.length > 0);
+
+    if (cleaned.length === 0) {
+      res.status(400).json({ error: 'Masukkan minimal satu nama anggota.' });
+      return;
+    }
+
+    let nextNum = db.members.reduce((max, m) => {
+      const parsed = Number.parseInt(m.memberNumber, 10);
+      return Number.isFinite(parsed) && parsed > max ? parsed : max;
+    }, 0) + 1;
+
+    const existingSet = new Set(db.members.map((m) => m.memberNumber.toLowerCase()));
+    const created: Member[] = [];
+    const now = new Date().toISOString();
+
+    for (const fullName of cleaned) {
+      let candidate = String(nextNum).padStart(3, '0');
+      while (existingSet.has(candidate.toLowerCase())) {
+        nextNum += 1;
+        candidate = String(nextNum).padStart(3, '0');
+      }
+      existingSet.add(candidate.toLowerCase());
+      nextNum += 1;
+
+      created.push({
+        id: `mem-${crypto.randomUUID()}`,
+        memberNumber: candidate,
+        fullName,
+        createdAt: now,
+      });
+    }
+
+    db.members.push(...created);
+    saveDatabase(db);
+    res.status(201).json({ createdCount: created.length, members: created });
+  });
+
+  app.put('/api/members/:id', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const { id } = req.params;
+    const member = db.members.find((m) => m.id === id);
+    if (!member) {
+      res.status(404).json({ error: 'Data anggota tidak ditemukan.' });
+      return;
+    }
+
+    const body = req.body as { memberNumber?: string; fullName?: string };
+    const memberNumber = (body.memberNumber || '').trim();
+    const fullName = (body.fullName || '').trim();
+
+    if (!memberNumber || !fullName) {
+      res.status(400).json({ error: 'Nomor anggota dan nama lengkap wajib diisi.' });
+      return;
+    }
+
+    const duplicate = db.members.some(
+      (m) => m.id !== id && m.memberNumber.toLowerCase() === memberNumber.toLowerCase()
+    );
+    if (duplicate) {
+      res.status(409).json({ error: `Nomor anggota "${memberNumber}" sudah digunakan anggota lain.` });
+      return;
+    }
+
+    member.memberNumber = memberNumber;
+    member.fullName = fullName;
+
+    // Keep linked dues payment snapshots synchronized
+    db.transactions.forEach((tx) => {
+      if (tx.memberId === id) {
+        tx.memberNumber = memberNumber;
+        tx.memberName = fullName;
+      }
+    });
+
+    saveDatabase(db);
+    res.json(member);
+  });
+
+  app.delete('/api/members/:id', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const { id } = req.params;
+    const index = db.members.findIndex((m) => m.id === id);
+    if (index === -1) {
+      res.status(404).json({ error: 'Data anggota tidak ditemukan.' });
+      return;
+    }
+
+    db.members.splice(index, 1);
+    saveDatabase(db);
+    res.json({ ok: true });
+  });
+
+  // --- Dues Payments (Single-Ledger linked to Income, Bendahara Only) ---
+  app.post('/api/payments', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as {
+      memberId?: string;
+      periodId?: string;
+      date?: string;
+      amount?: number;
+      description?: string;
+    };
+
+    const member = db.members.find((m) => m.id === body.memberId);
+    if (!member) {
+      res.status(404).json({ error: 'Anggota tidak ditemukan.' });
+      return;
+    }
+
+    const period = db.periods.find((p) => p.id === body.periodId);
+    if (!period) {
+      res.status(404).json({ error: 'Periode iuran tidak ditemukan.' });
+      return;
+    }
+
+    if (!isValidDateString(body.date)) {
+      res.status(400).json({ error: 'Tanggal pembayaran tidak valid.' });
+      return;
+    }
+
+    const amount = parsePositiveAmount(body.amount);
+    if (!amount) {
+      res.status(400).json({ error: 'Jumlah pembayaran harus lebih dari Rp 0.' });
+      return;
+    }
+
+    const paidSoFar = db.transactions
+      .filter((t) => t.isDuesPayment && t.memberId === member.id && t.periodId === period.id)
+      .reduce((sum, t) => sum + t.amount, 0);
+
+    const remaining = Math.max(0, period.duesAmount - paidSoFar);
+    if (remaining <= 0) {
+      res.status(400).json({
+        error: `${member.fullName} sudah lunas untuk periode ${period.label}. Gunakan fitur ubah jika ingin memperbarui nominal.`,
+      });
+      return;
+    }
+
+    if (amount > remaining) {
+      res.status(400).json({
+        error: `Jumlah pembayaran melebihi sisa kewajiban sebesar Rp ${remaining.toLocaleString('id-ID')}.`,
+      });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const isNowFull = paidSoFar + amount >= period.duesAmount;
+    const defaultNote = isNowFull
+      ? `Pembayaran iuran ${period.label}`
+      : `Pembayaran sebagian iuran ${period.label}`;
+
+    const tx: Transaction = {
+      id: `tx-pay-${crypto.randomUUID()}`,
+      date: body.date,
+      kind: 'pemasukan',
+      category: 'Iuran Kas',
+      amount,
+      description: (body.description || '').trim() || defaultNote,
+      isDuesPayment: true,
+      memberId: member.id,
+      memberNumber: member.memberNumber,
+      memberName: member.fullName,
+      periodId: period.id,
+      periodLabel: period.label,
+      createdBy: req.auth!.fullName,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    db.transactions.push(tx);
+    saveDatabase(db);
+    res.status(201).json(tx);
+  });
+
+  app.post('/api/payments/batch', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as {
+      periodId?: string;
+      date?: string;
+      items?: Array<{ memberId?: string; amount?: number; description?: string }>;
+    };
+
+    const period = db.periods.find((p) => p.id === body.periodId);
+    if (!period) {
+      res.status(404).json({ error: 'Periode iuran tidak ditemukan.' });
+      return;
+    }
+    if (!isValidDateString(body.date)) {
+      res.status(400).json({ error: 'Tanggal pembayaran tidak valid.' });
+      return;
+    }
+    const items = Array.isArray(body.items) ? body.items : [];
+    if (items.length === 0) {
+      res.status(400).json({ error: 'Pilih minimal satu anggota untuk dicatat pembayarannya.' });
+      return;
+    }
+
+    const addedForMember = new Map<string, number>();
+    const pendingTxs: Transaction[] = [];
+    const now = new Date().toISOString();
+
+    for (const item of items) {
+      const member = db.members.find((m) => m.id === item.memberId);
+      if (!member) {
+        res.status(404).json({ error: 'Salah satu anggota tidak ditemukan.' });
+        return;
+      }
+      const amount = parsePositiveAmount(item.amount);
+      if (!amount) {
+        res.status(400).json({ error: `Nominal untuk ${member.fullName} harus lebih dari Rp 0.` });
+        return;
+      }
+
+      const paidExisting = db.transactions
+        .filter((t) => t.isDuesPayment && t.memberId === member.id && t.periodId === period.id)
+        .reduce((sum, t) => sum + t.amount, 0);
+      const paidBatch = addedForMember.get(member.id) || 0;
+      const remaining = Math.max(0, period.duesAmount - (paidExisting + paidBatch));
+
+      if (remaining <= 0) {
+        res.status(400).json({ error: `${member.fullName} sudah lunas pada periode ${period.label}.` });
+        return;
+      }
+      if (amount > remaining) {
+        res.status(400).json({
+          error: `Nominal untuk ${member.fullName} melebihi sisa kewajiban (Rp ${remaining.toLocaleString('id-ID')}).`,
+        });
+        return;
+      }
+
+      addedForMember.set(member.id, paidBatch + amount);
+      const isNowFull = paidExisting + paidBatch + amount >= period.duesAmount;
+      const defaultNote = isNowFull
+        ? `Pembayaran iuran ${period.label}`
+        : `Pembayaran sebagian iuran ${period.label}`;
+
+      pendingTxs.push({
+        id: `tx-pay-${crypto.randomUUID()}`,
+        date: body.date,
+        kind: 'pemasukan',
+        category: 'Iuran Kas',
+        amount,
+        description: (item.description || '').trim() || defaultNote,
+        isDuesPayment: true,
+        memberId: member.id,
+        memberNumber: member.memberNumber,
+        memberName: member.fullName,
+        periodId: period.id,
+        periodLabel: period.label,
+        createdBy: req.auth!.fullName,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    db.transactions.push(...pendingTxs);
+    saveDatabase(db);
+    res.status(201).json({ count: pendingTxs.length, transactions: pendingTxs });
+  });
+
+  app.put('/api/payments/:id', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const { id } = req.params;
+    const tx = db.transactions.find((t) => t.id === id && t.isDuesPayment);
+    if (!tx) {
+      res.status(404).json({ error: 'Catatan pembayaran tidak ditemukan.' });
+      return;
+    }
+
+    const body = req.body as {
+      date?: string;
+      amount?: number;
+      description?: string;
+      periodId?: string;
+    };
+
+    if (!isValidDateString(body.date)) {
+      res.status(400).json({ error: 'Tanggal pembayaran tidak valid.' });
+      return;
+    }
+
+    const amount = parsePositiveAmount(body.amount);
+    if (!amount) {
+      res.status(400).json({ error: 'Jumlah pembayaran harus lebih dari Rp 0.' });
+      return;
+    }
+
+    const targetPeriodId = body.periodId || tx.periodId;
+    const period = db.periods.find((p) => p.id === targetPeriodId);
+    if (!period) {
+      res.status(404).json({ error: 'Periode iuran tidak ditemukan.' });
+      return;
+    }
+
+    const otherPaid = db.transactions
+      .filter(
+        (t) =>
+          t.id !== id &&
+          t.isDuesPayment &&
+          t.memberId === tx.memberId &&
+          t.periodId === period.id
+      )
+      .reduce((sum, t) => sum + t.amount, 0);
+
+    const maxAllowed = Math.max(0, period.duesAmount - otherPaid);
+    if (amount > maxAllowed) {
+      res.status(400).json({
+        error: `Jumlah melebihi batas kewajiban periode ${period.label} (maksimal Rp ${maxAllowed.toLocaleString('id-ID')}).`,
+      });
+      return;
+    }
+
+    tx.date = body.date;
+    tx.amount = amount;
+    tx.periodId = period.id;
+    tx.periodLabel = period.label;
+    tx.description = (body.description || '').trim() || `Pembayaran iuran ${period.label}`;
+    tx.updatedAt = new Date().toISOString();
+
+    saveDatabase(db);
+    res.json(tx);
+  });
+
+  app.delete('/api/payments/:id', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const { id } = req.params;
+    const index = db.transactions.findIndex((t) => t.id === id && t.isDuesPayment);
+    if (index === -1) {
+      res.status(404).json({ error: 'Catatan pembayaran tidak ditemukan.' });
+      return;
+    }
+
+    db.transactions.splice(index, 1);
+    saveDatabase(db);
+    res.json({ ok: true });
+  });
+
+  // --- General Income & Expense CRUD (Bendahara Only) ---
+  app.post('/api/transactions', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as {
+      date?: string;
+      kind?: TransactionKind;
+      category?: string;
+      amount?: number;
+      description?: string;
+    };
+
+    if (body.kind !== 'pemasukan' && body.kind !== 'pengeluaran') {
+      res.status(400).json({ error: 'Jenis transaksi tidak valid.' });
+      return;
+    }
+
+    if (!isValidDateString(body.date)) {
+      res.status(400).json({ error: 'Tanggal transaksi wajib diisi dengan benar.' });
+      return;
+    }
+
+    const category = (body.category || '').trim();
+    if (body.kind === 'pemasukan' && !INCOME_CATEGORY_SET.has(category)) {
+      res.status(400).json({
+        error: 'Kategori pemasukan tidak valid. Untuk iuran anggota, gunakan menu Pembayaran Iuran.',
+      });
+      return;
+    }
+    if (body.kind === 'pengeluaran' && !EXPENSE_CATEGORY_SET.has(category)) {
+      res.status(400).json({ error: 'Kategori pengeluaran tidak valid.' });
+      return;
+    }
+
+    const amount = parsePositiveAmount(body.amount);
+    if (!amount) {
+      res.status(400).json({ error: 'Jumlah uang harus lebih dari Rp 0.' });
+      return;
+    }
+
+    const description = (body.description || '').trim();
+    if (!description) {
+      res.status(400).json({ error: 'Keterangan transaksi wajib diisi.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const tx: Transaction = {
+      id: `tx-${body.kind === 'pemasukan' ? 'inc' : 'exp'}-${crypto.randomUUID()}`,
+      date: body.date,
+      kind: body.kind,
+      category,
+      amount,
+      description,
+      isDuesPayment: false,
+      createdBy: req.auth!.fullName,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    db.transactions.push(tx);
+    saveDatabase(db);
+    res.status(201).json(tx);
+  });
+
+  app.put('/api/transactions/:id', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const { id } = req.params;
+    const tx = db.transactions.find((t) => t.id === id);
+    if (!tx) {
+      res.status(404).json({ error: 'Transaksi tidak ditemukan.' });
+      return;
+    }
+
+    if (tx.isDuesPayment) {
+      res.status(400).json({
+        error: 'Transaksi iuran kas dikelola melalui menu Pembayaran Iuran agar status anggota tetap sinkron.',
+      });
+      return;
+    }
+
+    const body = req.body as {
+      date?: string;
+      category?: string;
+      amount?: number;
+      description?: string;
+    };
+
+    if (!isValidDateString(body.date)) {
+      res.status(400).json({ error: 'Tanggal transaksi tidak valid.' });
+      return;
+    }
+
+    const category = (body.category || '').trim();
+    if (tx.kind === 'pemasukan' && !INCOME_CATEGORY_SET.has(category)) {
+      res.status(400).json({ error: 'Kategori pemasukan tidak valid.' });
+      return;
+    }
+    if (tx.kind === 'pengeluaran' && !EXPENSE_CATEGORY_SET.has(category)) {
+      res.status(400).json({ error: 'Kategori pengeluaran tidak valid.' });
+      return;
+    }
+
+    const amount = parsePositiveAmount(body.amount);
+    if (!amount) {
+      res.status(400).json({ error: 'Jumlah uang harus lebih dari Rp 0.' });
+      return;
+    }
+
+    const description = (body.description || '').trim();
+    if (!description) {
+      res.status(400).json({ error: 'Keterangan transaksi wajib diisi.' });
+      return;
+    }
+
+    tx.date = body.date;
+    tx.category = category;
+    tx.amount = amount;
+    tx.description = description;
+    tx.updatedAt = new Date().toISOString();
+
+    saveDatabase(db);
+    res.json(tx);
+  });
+
+  app.delete('/api/transactions/:id', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const { id } = req.params;
+    const index = db.transactions.findIndex((t) => t.id === id);
+    if (index === -1) {
+      res.status(404).json({ error: 'Transaksi tidak ditemukan.' });
+      return;
+    }
+
+    db.transactions.splice(index, 1);
+    saveDatabase(db);
+    res.json({ ok: true });
+  });
+
+  // --- Dues Settings & Periods (Bendahara Only) ---
+  app.put('/api/settings', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as Partial<ClassSettings>;
+    const className = (body.className || '').trim();
+    const academicYear = (body.academicYear || '').trim();
+    const initialBalance = Number(body.initialBalance);
+    const duesAmount = parsePositiveAmount(body.duesAmount);
+    const billingCycle = body.billingCycle;
+    const activePeriodId = body.activePeriodId;
+
+    if (!className || !academicYear) {
+      res.status(400).json({ error: 'Nama kelas dan tahun ajaran wajib diisi.' });
+      return;
+    }
+    if (!Number.isFinite(initialBalance) || initialBalance < 0) {
+      res.status(400).json({ error: 'Saldo awal tidak boleh bernilai negatif.' });
+      return;
+    }
+    if (!duesAmount) {
+      res.status(400).json({ error: 'Besaran iuran harus lebih dari Rp 0.' });
+      return;
+    }
+    if (billingCycle !== 'mingguan' && billingCycle !== 'bulanan') {
+      res.status(400).json({ error: 'Periode iuran harus mingguan atau bulanan.' });
+      return;
+    }
+    if (!activePeriodId || !db.periods.some((p) => p.id === activePeriodId)) {
+      res.status(400).json({ error: 'Periode aktif tidak ditemukan.' });
+      return;
+    }
+
+    db.settings = {
+      className,
+      academicYear,
+      initialBalance: Math.round(initialBalance),
+      duesAmount,
+      billingCycle,
+      activePeriodId,
+    };
+
+    // Update active period's dues target if requested
+    const activePeriod = db.periods.find((p) => p.id === activePeriodId);
+    if (activePeriod) {
+      activePeriod.duesAmount = duesAmount;
+      activePeriod.cycle = billingCycle;
+    }
+
+    saveDatabase(db);
+    res.json(db.settings);
+  });
+
+  app.post('/api/periods', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as {
+      label?: string;
+      cycle?: BillingCycle;
+      startDate?: string;
+      endDate?: string;
+      duesAmount?: number;
+      setAsActive?: boolean;
+    };
+
+    const label = (body.label || '').trim();
+    if (!label) {
+      res.status(400).json({ error: 'Nama periode wajib diisi.' });
+      return;
+    }
+    if (body.cycle !== 'mingguan' && body.cycle !== 'bulanan') {
+      res.status(400).json({ error: 'Siklus periode harus mingguan atau bulanan.' });
+      return;
+    }
+    if (!isValidDateString(body.startDate) || !isValidDateString(body.endDate)) {
+      res.status(400).json({ error: 'Tanggal mulai dan selesai periode tidak valid.' });
+      return;
+    }
+    if (body.endDate < body.startDate) {
+      res.status(400).json({ error: 'Tanggal selesai tidak boleh lebih awal dari tanggal mulai.' });
+      return;
+    }
+
+    const duesAmount = parsePositiveAmount(body.duesAmount ?? db.settings.duesAmount);
+    if (!duesAmount) {
+      res.status(400).json({ error: 'Besaran iuran periode harus lebih dari Rp 0.' });
+      return;
+    }
+
+    const newPeriod: DuesPeriod = {
+      id: `per-${crypto.randomUUID()}`,
+      label,
+      cycle: body.cycle,
+      startDate: body.startDate,
+      endDate: body.endDate,
+      duesAmount,
+      createdAt: new Date().toISOString(),
+    };
+
+    db.periods.push(newPeriod);
+    if (body.setAsActive) {
+      db.settings.activePeriodId = newPeriod.id;
+      db.settings.billingCycle = newPeriod.cycle;
+      db.settings.duesAmount = newPeriod.duesAmount;
+    }
+
+    saveDatabase(db);
+    res.status(201).json(newPeriod);
+  });
+
+  app.put('/api/periods/:id', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const { id } = req.params;
+    const period = db.periods.find((p) => p.id === id);
+    if (!period) {
+      res.status(404).json({ error: 'Periode tidak ditemukan.' });
+      return;
+    }
+
+    const body = req.body as {
+      label?: string;
+      duesAmount?: number;
+      setAsActive?: boolean;
+    };
+
+    if (body.label && body.label.trim()) {
+      period.label = body.label.trim();
+      db.transactions.forEach((tx) => {
+        if (tx.periodId === id) {
+          tx.periodLabel = period.label;
+        }
+      });
+    }
+
+    if (body.duesAmount !== undefined) {
+      const parsed = parsePositiveAmount(body.duesAmount);
+      if (!parsed) {
+        res.status(400).json({ error: 'Besaran iuran harus lebih dari Rp 0.' });
+        return;
+      }
+      period.duesAmount = parsed;
+    }
+
+    if (body.setAsActive) {
+      db.settings.activePeriodId = period.id;
+      db.settings.billingCycle = period.cycle;
+      db.settings.duesAmount = period.duesAmount;
+    }
+
+    saveDatabase(db);
+    res.json(period);
+  });
+
+  app.delete('/api/periods/:id', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const { id } = req.params;
+    const index = db.periods.findIndex((p) => p.id === id);
+    if (index === -1) {
+      res.status(404).json({ error: 'Periode tidak ditemukan.' });
+      return;
+    }
+    if (db.settings.activePeriodId === id) {
+      res.status(400).json({ error: 'Periode yang sedang aktif tidak dapat dihapus.' });
+      return;
+    }
+    const hasPayments = db.transactions.some((t) => t.isDuesPayment && t.periodId === id);
+    if (hasPayments) {
+      res.status(400).json({
+        error: 'Periode yang sudah memiliki riwayat pembayaran tidak dapat dihapus agar histori keuangan tetap utuh.',
+      });
+      return;
+    }
+
+    db.periods.splice(index, 1);
+    saveDatabase(db);
+    res.json({ ok: true });
+  });
+
+  // --- User Account Management (Bendahara Only) ---
+  app.post('/api/users', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as {
+      username?: string;
+      fullName?: string;
+      role?: UserRole;
+      password?: string;
+    };
+
+    const username = (body.username || '').trim().toLowerCase();
+    const fullName = (body.fullName || '').trim();
+    const role = body.role;
+    const password = body.password || '';
+
+    if (!username || !/^[a-z0-9._-]{3,30}$/.test(username)) {
+      res.status(400).json({
+        error: 'Username harus 3-30 karakter (huruf kecil, angka, titik, garis bawah, atau tanda hubung).',
+      });
+      return;
+    }
+    if (!fullName) {
+      res.status(400).json({ error: 'Nama lengkap pengguna wajib diisi.' });
+      return;
+    }
+    if (role !== 'bendahara' && role !== 'anggota') {
+      res.status(400).json({ error: 'Peran pengguna harus Bendahara atau Anggota.' });
+      return;
+    }
+    if (password.length < 6) {
+      res.status(400).json({ error: 'Kata sandi minimal 6 karakter.' });
+      return;
+    }
+    if (db.users.some((u) => u.username.toLowerCase() === username)) {
+      res.status(409).json({ error: `Username "${username}" sudah digunakan.` });
+      return;
+    }
+
+    const newUser: StoredUser = {
+      id: `usr-${crypto.randomUUID()}`,
+      username,
+      fullName,
+      role,
+      passwordHash: hashPassword(password),
+      createdAt: new Date().toISOString(),
+    };
+
+    db.users.push(newUser);
+    saveDatabase(db);
+    res.status(201).json(toPublicUser(newUser));
+  });
+
+  app.put(
+    '/api/users/:id/reset-password',
+    requireAuth,
+    requireBendahara,
+    (req: AuthenticatedRequest, res: Response) => {
+      const { id } = req.params;
+      const target = db.users.find((u) => u.id === id);
+      if (!target) {
+        res.status(404).json({ error: 'Akun pengguna tidak ditemukan.' });
+        return;
+      }
+
+      const body = req.body as { password?: string };
+      if (!body.password || body.password.length < 6) {
+        res.status(400).json({ error: 'Kata sandi baru minimal 6 karakter.' });
+        return;
+      }
+
+      target.passwordHash = hashPassword(body.password);
+      saveDatabase(db);
+      res.json({ ok: true });
+    }
+  );
+
+  app.delete('/api/users/:id', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const { id } = req.params;
+    if (req.auth!.uid === id) {
+      res.status(400).json({ error: 'Anda tidak dapat menghapus akun yang sedang digunakan.' });
+      return;
+    }
+
+    const target = db.users.find((u) => u.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'Akun pengguna tidak ditemukan.' });
+      return;
+    }
+
+    if (target.role === 'bendahara') {
+      const bendaharaCount = db.users.filter((u) => u.role === 'bendahara').length;
+      if (bendaharaCount <= 1) {
+        res.status(400).json({ error: 'Minimal harus ada satu akun Bendahara di dalam sistem.' });
+        return;
+      }
+    }
+
+    db.users = db.users.filter((u) => u.id !== id);
+    saveDatabase(db);
+    res.json({ ok: true });
+  });
+
+  // --- Vite / Static Serving ---
+  const isProd = process.env.NODE_ENV === 'production';
+  const distDir = path.resolve(process.cwd(), 'dist');
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get('/{*path}', (_req: Request, res: Response) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`KASIN server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+createApp().catch((err) => {
+  console.error('Failed to start KASIN server:', err);
+  process.exit(1);
+});
