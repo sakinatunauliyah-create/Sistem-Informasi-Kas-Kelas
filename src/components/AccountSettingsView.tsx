@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { KeyRound, Plus, Shield, Trash2, UserPlus, X } from 'lucide-react';
-import type { UserPublic, UserRole } from '../types';
+import { KeyRound, Shield, Trash2, UserCheck, UserPlus, X } from 'lucide-react';
+import type { ClassSettings, Member, UserPublic } from '../types';
 import { apiRequest } from '../utils/api';
 import { formatDateId } from '../utils/format';
 import { ConfirmModal } from './ConfirmModal';
@@ -8,6 +8,9 @@ import { ConfirmModal } from './ConfirmModal';
 interface AccountSettingsViewProps {
   user: UserPublic;
   users?: UserPublic[];
+  members: Member[];
+  settings: ClassSettings;
+  hasDefaultMemberPassword?: boolean;
   token: string;
   onUserUpdated: (user: UserPublic) => void;
   onRefresh: () => Promise<void>;
@@ -17,6 +20,9 @@ interface AccountSettingsViewProps {
 export function AccountSettingsView({
   user,
   users = [],
+  members,
+  settings,
+  hasDefaultMemberPassword = false,
   token,
   onUserUpdated,
   onRefresh,
@@ -25,18 +31,33 @@ export function AccountSettingsView({
   const isBendahara = user.role === 'bendahara';
   const isEnvManaged = user.id.startsWith('env-');
 
-  // Own profile & password state
-  const [fullName, setFullName] = useState(user.fullName);
+  // Own password state
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
 
-  // Add User Modal (Bendahara)
+  // Two Bendahara seats & default member password
+  const initialBendaharas =
+    settings.bendaharaMemberIds && settings.bendaharaMemberIds.length > 0
+      ? settings.bendaharaMemberIds
+      : settings.bendaharaMemberId
+      ? [settings.bendaharaMemberId]
+      : [];
+  const [bendahara1Id, setBendahara1Id] = useState(
+    initialBendaharas[0] || members[0]?.id || ''
+  );
+  const [bendahara2Id, setBendahara2Id] = useState(
+    initialBendaharas[1] || members[1]?.id || members[0]?.id || ''
+  );
+  const [savingBendahara, setSavingBendahara] = useState(false);
+
+  const [defaultMemberPass, setDefaultMemberPass] = useState('');
+  const [savingDefaultPass, setSavingDefaultPass] = useState(false);
+
+  // Per-member custom password modal
   const [addModalOpen, setAddModalOpen] = useState(false);
-  const [newUsername, setNewUsername] = useState('');
-  const [newUserFullName, setNewUserFullName] = useState('');
-  const [newUserRole, setNewUserRole] = useState<UserRole>('anggota');
-  const [newUserPassword, setNewUserPassword] = useState('');
+  const [selectedMemberId, setSelectedMemberId] = useState(members[0]?.id || '');
+  const [memberCustomPassword, setMemberCustomPassword] = useState('');
   const [creatingUser, setCreatingUser] = useState(false);
 
   // Reset Password Modal
@@ -44,11 +65,11 @@ export function AccountSettingsView({
   const [resetPasswordVal, setResetPasswordVal] = useState('');
   const [resetting, setResetting] = useState(false);
 
-  // Delete User Modal
+  // Delete Custom Password Override Modal
   const [deleteTarget, setDeleteTarget] = useState<UserPublic | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  async function handleUpdateProfile(e: React.FormEvent) {
+  async function handleUpdateOwnPassword(e: React.FormEvent) {
     e.preventDefault();
     setSavingProfile(true);
     try {
@@ -56,24 +77,64 @@ export function AccountSettingsView({
         method: 'POST',
         token,
         body: {
-          fullName,
-          currentPassword: currentPassword || undefined,
-          newPassword: newPassword || undefined,
+          currentPassword,
+          newPassword,
         },
       });
       onUserUpdated(res.user);
       setCurrentPassword('');
       setNewPassword('');
-      onToast('success', 'Pengaturan akun Anda berhasil diperbarui.');
+      onToast('success', 'Kata sandi akun Anda berhasil diperbarui.');
       await onRefresh();
     } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Gagal memperbarui akun.');
+      onToast('error', err instanceof Error ? err.message : 'Gagal memperbarui kata sandi.');
     } finally {
       setSavingProfile(false);
     }
   }
 
-  async function handleCreateUser(e: React.FormEvent) {
+  async function handleSaveBendaharaMember(e: React.FormEvent) {
+    e.preventDefault();
+    if (!bendahara1Id || !bendahara2Id || bendahara1Id === bendahara2Id) {
+      onToast('error', 'Pilih 2 anggota yang berbeda sebagai Bendahara kelas.');
+      return;
+    }
+    setSavingBendahara(true);
+    try {
+      await apiRequest('/api/settings/bendahara', {
+        method: 'PUT',
+        token,
+        body: { memberIds: [bendahara1Id, bendahara2Id] },
+      });
+      onToast('success', 'Daftar 2 Bendahara kelas berhasil diperbarui.');
+      await onRefresh();
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Gagal mengubah Bendahara.');
+    } finally {
+      setSavingBendahara(false);
+    }
+  }
+
+  async function handleSaveDefaultMemberPass(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingDefaultPass(true);
+    try {
+      await apiRequest('/api/auth/default-member-password', {
+        method: 'PUT',
+        token,
+        body: { password: defaultMemberPass },
+      });
+      setDefaultMemberPass('');
+      onToast('success', 'Kata sandi masuk default anggota kelas berhasil diperbarui.');
+      await onRefresh();
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Gagal menyimpan kata sandi default.');
+    } finally {
+      setSavingDefaultPass(false);
+    }
+  }
+
+  async function handleSetMemberCustomPassword(e: React.FormEvent) {
     e.preventDefault();
     setCreatingUser(true);
     try {
@@ -81,20 +142,16 @@ export function AccountSettingsView({
         method: 'POST',
         token,
         body: {
-          username: newUsername,
-          fullName: newUserFullName,
-          role: newUserRole,
-          password: newUserPassword,
+          memberId: selectedMemberId,
+          password: memberCustomPassword,
         },
       });
       setAddModalOpen(false);
-      setNewUsername('');
-      setNewUserFullName('');
-      setNewUserPassword('');
-      onToast('success', 'Akun pengguna baru berhasil ditambahkan.');
+      setMemberCustomPassword('');
+      onToast('success', 'Kata sandi khusus anggota berhasil disimpan.');
       await onRefresh();
     } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Gagal membuat akun pengguna.');
+      onToast('error', err instanceof Error ? err.message : 'Gagal mengatur kata sandi anggota.');
     } finally {
       setCreatingUser(false);
     }
@@ -110,7 +167,7 @@ export function AccountSettingsView({
         token,
         body: { password: resetPasswordVal },
       });
-      onToast('success', `Kata sandi untuk "${resetTarget.username}" berhasil diatur ulang.`);
+      onToast('success', `Kata sandi untuk "${resetTarget.fullName}" berhasil diatur ulang.`);
       setResetTarget(null);
       setResetPasswordVal('');
     } catch (err) {
@@ -128,11 +185,14 @@ export function AccountSettingsView({
         method: 'DELETE',
         token,
       });
-      onToast('success', `Akun "${deleteTarget.username}" berhasil dihapus.`);
+      onToast(
+        'success',
+        `Kata sandi khusus "${deleteTarget.fullName}" dihapus. Anggota kini memakai kata sandi default kelas.`
+      );
       setDeleteTarget(null);
       await onRefresh();
     } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Gagal menghapus akun.');
+      onToast('error', err instanceof Error ? err.message : 'Gagal menghapus pengaturan sandi.');
     } finally {
       setDeleting(false);
     }
@@ -141,104 +201,193 @@ export function AccountSettingsView({
   return (
     <div className="space-y-6">
       <div>
-        <h2 className="text-xl font-bold text-slate-900 tracking-tight">Pengaturan Akun</h2>
+        <h2 className="text-xl font-bold text-slate-900 tracking-tight">Pengaturan Akun & Akses Login</h2>
         <p className="mt-1 text-sm text-slate-500">
-          Kelola profil, kata sandi, dan hak akses akun pengguna aplikasi KASIN.
+          Hanya Bendahara dan Anggota yang tertera di Data Anggota yang dapat masuk ke aplikasi KASIN.
         </p>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Current Account Card */}
-        <div className="lg:col-span-5 rounded-xl border border-slate-200 bg-white p-6">
-          <div className="flex items-center gap-3 pb-4 border-b border-slate-100">
-            <div className="h-10 w-10 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center">
-              <Shield className="h-5 w-5" />
+        <div className="lg:col-span-5 space-y-6">
+          <div className="rounded-xl border border-slate-200 bg-white p-6">
+            <div className="flex items-center gap-3 pb-4 border-b border-slate-100">
+              <div className="h-10 w-10 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center">
+                <Shield className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">{user.fullName}</h3>
+                <p className="text-xs text-slate-500">
+                  NIS / No. Anggota: <span className="font-mono text-slate-800">{user.memberNumber || user.username}</span> ·{' '}
+                  {isBendahara ? 'Bendahara Kelas' : 'Anggota Kelas'}
+                </p>
+              </div>
             </div>
-            <div>
-              <h3 className="text-base font-semibold text-slate-900">Profil Akun Aktif</h3>
-              <p className="text-xs text-slate-500">
-                Username: <span className="font-mono text-slate-800">{user.username}</span> ·{' '}
-                {user.role === 'bendahara' ? 'Bendahara' : 'Anggota'}
+
+            {isEnvManaged ? (
+              <p className="mt-4 text-sm text-slate-600 leading-relaxed">
+                Akun ini dikelola melalui pengaturan lingkungan server (Environment Passcode).
               </p>
-            </div>
+            ) : (
+              <form onSubmit={handleUpdateOwnPassword} className="mt-5 space-y-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Kata Sandi Saat Ini
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                    placeholder="Masukkan kata sandi saat ini"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Kata Sandi Baru (min. 6 karakter)
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                    placeholder="Masukkan kata sandi baru"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={savingProfile}
+                  className="w-full rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-800 transition-colors disabled:opacity-60"
+                >
+                  {savingProfile ? 'Menyimpan...' : 'Ubah Kata Sandi Saya'}
+                </button>
+              </form>
+            )}
           </div>
 
-          {isEnvManaged ? (
-            <p className="mt-4 text-sm text-slate-600 leading-relaxed">
-              Akun ini dikonfigurasi melalui pengaturan lingkungan server (Environment Passcode). Perubahan kata sandi dilakukan melalui panel Secrets.
-            </p>
-          ) : (
-            <form onSubmit={handleUpdateProfile} className="mt-5 space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Nama Lengkap
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={fullName}
-                  onChange={(e) => setFullName(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Kata Sandi Saat Ini (diisi jika ingin ganti sandi)
-                </label>
-                <input
-                  type="password"
-                  value={currentPassword}
-                  onChange={(e) => setCurrentPassword(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-                  placeholder="Kata sandi saat ini"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Kata Sandi Baru (min. 6 karakter)
-                </label>
-                <input
-                  type="password"
-                  minLength={6}
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-                  placeholder="Kosongkan jika tidak mengubah sandi"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={savingProfile}
-                className="w-full rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-800 transition-colors disabled:opacity-60"
+          {isBendahara && (
+            <>
+              {/* Designate 2 Bendaharas */}
+              <form
+                onSubmit={handleSaveBendaharaMember}
+                className="rounded-xl border border-slate-200 bg-white p-6 space-y-4"
               >
-                {savingProfile ? 'Menyimpan...' : 'Simpan Perubahan Akun'}
-              </button>
-            </form>
+                <div className="flex items-center gap-2.5">
+                  <UserCheck className="h-4 w-4 text-blue-700" />
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Bendahara Kelas Terdaftar (2 Orang)
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-500">
+                  Kelas memiliki tepat 2 Bendahara resmi yang dapat masuk melalui akses Bendahara di halaman login.
+                </p>
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Bendahara 1
+                    </label>
+                    <select
+                      value={bendahara1Id}
+                      onChange={(e) => setBendahara1Id(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    >
+                      {members.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.memberNumber} - {m.fullName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Bendahara 2
+                    </label>
+                    <select
+                      value={bendahara2Id}
+                      onChange={(e) => setBendahara2Id(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    >
+                      {members.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.memberNumber} - {m.fullName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <button
+                  type="submit"
+                  disabled={savingBendahara}
+                  className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 transition-colors disabled:opacity-60"
+                >
+                  {savingBendahara ? 'Menyimpan...' : 'Simpan 2 Bendahara Kelas'}
+                </button>
+              </form>
+
+              {/* Default Member Password */}
+              <form
+                onSubmit={handleSaveDefaultMemberPass}
+                className="rounded-xl border border-slate-200 bg-white p-6 space-y-3"
+              >
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Kata Sandi Masuk Default Anggota
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Status saat ini:{' '}
+                  <strong className={hasDefaultMemberPassword ? 'text-emerald-700' : 'text-amber-700'}>
+                    {hasDefaultMemberPassword ? 'Sudah diatur' : 'Belum diatur'}
+                  </strong>
+                  . Digunakan oleh anggota yang belum membuat kata sandi pribadi.
+                </p>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={defaultMemberPass}
+                  onChange={(e) => setDefaultMemberPass(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                  placeholder="Kata sandi default anggota baru (min. 6 karakter)"
+                />
+                <button
+                  type="submit"
+                  disabled={savingDefaultPass}
+                  className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 transition-colors disabled:opacity-60"
+                >
+                  {savingDefaultPass ? 'Menyimpan...' : 'Simpan Sandi Default Anggota'}
+                </button>
+              </form>
+            </>
           )}
         </div>
 
-        {/* User Management Table (Bendahara Only) */}
+        {/* Registered Member Accounts Table (Bendahara Only) */}
         {isBendahara && (
-          <div className="lg:col-span-7 rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div className="lg:col-span-7 rounded-xl border border-slate-200 bg-white overflow-hidden self-start">
             <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">
-                  Daftar Akun Pengguna
+                  Akun & Sandi Khusus Anggota
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Tambahkan akun untuk anggota kelas agar dapat memantau kas secara transparan.
+                  Semua anggota di Data Anggota bisa masuk dengan sandi default, atau atur sandi pribadi di sini.
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setAddModalOpen(true)}
+                onClick={() => {
+                  setSelectedMemberId(members[0]?.id || '');
+                  setMemberCustomPassword('');
+                  setAddModalOpen(true);
+                }}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
               >
                 <UserPlus className="h-3.5 w-3.5" />
-                <span>Tambah Akun</span>
+                <span>Atur Sandi Anggota</span>
               </button>
             </div>
 
@@ -246,7 +395,7 @@ export function AccountSettingsView({
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50/80 text-xs font-semibold text-slate-600">
-                    <th className="py-3 px-5">Username</th>
+                    <th className="py-3 px-5">NIS / No. Anggota</th>
                     <th className="py-3 px-4">Nama Lengkap</th>
                     <th className="py-3 px-4">Peran</th>
                     <th className="py-3 px-4">Dibuat</th>
@@ -257,14 +406,14 @@ export function AccountSettingsView({
                   {users.length === 0 ? (
                     <tr>
                       <td colSpan={5} className="py-8 px-5 text-center text-slate-500">
-                        Belum ada akun tersimpan di database.
+                        Belum ada akun khusus tersimpan.
                       </td>
                     </tr>
                   ) : (
                     users.map((u) => (
                       <tr key={u.id} className="hover:bg-slate-50/70">
                         <td className="py-3 px-5 font-mono text-blue-700 font-medium whitespace-nowrap">
-                          {u.username}
+                          {u.memberNumber || u.username}
                         </td>
                         <td className="py-3 px-4 font-medium text-slate-900 whitespace-nowrap">
                           {u.fullName}
@@ -288,12 +437,12 @@ export function AccountSettingsView({
                             >
                               <KeyRound className="h-4 w-4" />
                             </button>
-                            {u.id !== user.id && (
+                            {u.role === 'anggota' && (
                               <button
                                 type="button"
                                 onClick={() => setDeleteTarget(u)}
                                 className="p-1.5 text-slate-500 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors"
-                                title="Hapus akun"
+                                title="Hapus sandi khusus (kembali ke sandi default)"
                               >
                                 <Trash2 className="h-4 w-4" />
                               </button>
@@ -310,7 +459,7 @@ export function AccountSettingsView({
         )}
       </div>
 
-      {/* Add User Modal */}
+      {/* Set Member Password Modal */}
       {addModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
@@ -319,7 +468,9 @@ export function AccountSettingsView({
         >
           <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
             <div className="flex items-center justify-between pb-4 border-b border-slate-100">
-              <h3 className="text-base font-semibold text-slate-900">Tambah Akun Pengguna</h3>
+              <h3 className="text-base font-semibold text-slate-900">
+                Atur Kata Sandi Khusus Anggota
+              </h3>
               <button
                 type="button"
                 onClick={() => setAddModalOpen(false)}
@@ -330,57 +481,33 @@ export function AccountSettingsView({
               </button>
             </div>
 
-            <form onSubmit={handleCreateUser} className="mt-5 space-y-4">
+            <form onSubmit={handleSetMemberCustomPassword} className="mt-5 space-y-4">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Username
-                </label>
-                <input
-                  type="text"
-                  required
-                  pattern="[a-z0-9._-]{3,30}"
-                  value={newUsername}
-                  onChange={(e) => setNewUsername(e.target.value.toLowerCase())}
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
-                  placeholder="Contoh: anggota_xi2"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Nama Lengkap
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={newUserFullName}
-                  onChange={(e) => setNewUserFullName(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                  placeholder="Contoh: Bagas Kurniawan"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Peran Akun
+                  Pilih Anggota (dari Data Anggota)
                 </label>
                 <select
-                  value={newUserRole}
-                  onChange={(e) => setNewUserRole(e.target.value as UserRole)}
+                  value={selectedMemberId}
+                  onChange={(e) => setSelectedMemberId(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                 >
-                  <option value="anggota">Anggota (Hanya Lihat & Unduh Laporan)</option>
-                  <option value="bendahara">Bendahara (Akses Penuh)</option>
+                  {members.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.memberNumber} - {m.fullName}
+                    </option>
+                  ))}
                 </select>
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Kata Sandi Awal (min. 6 karakter)
+                  Kata Sandi Baru (min. 6 karakter)
                 </label>
                 <input
                   type="password"
                   required
                   minLength={6}
-                  value={newUserPassword}
-                  onChange={(e) => setNewUserPassword(e.target.value)}
+                  value={memberCustomPassword}
+                  onChange={(e) => setMemberCustomPassword(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                   placeholder="Minimal 6 karakter"
                 />
@@ -397,10 +524,9 @@ export function AccountSettingsView({
                 <button
                   type="submit"
                   disabled={creatingUser}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60"
+                  className="px-4 py-2 text-sm font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60"
                 >
-                  <Plus className="h-4 w-4" />
-                  <span>{creatingUser ? 'Menyimpan...' : 'Buat Akun'}</span>
+                  {creatingUser ? 'Menyimpan...' : 'Simpan Kata Sandi'}
                 </button>
               </div>
             </form>
@@ -430,8 +556,8 @@ export function AccountSettingsView({
             </div>
             <form onSubmit={handleResetPassword} className="mt-4 space-y-4">
               <p className="text-xs text-slate-600">
-                Masukkan kata sandi baru untuk akun{' '}
-                <strong className="font-mono text-slate-900">{resetTarget.username}</strong>.
+                Masukkan kata sandi baru untuk{' '}
+                <strong className="text-slate-900">{resetTarget.fullName}</strong>.
               </p>
               <input
                 type="password"
@@ -465,8 +591,8 @@ export function AccountSettingsView({
 
       <ConfirmModal
         open={Boolean(deleteTarget)}
-        title="Hapus Akun Pengguna"
-        description={`Hapus akun "${deleteTarget?.username}" (${deleteTarget?.fullName})? Pengguna ini tidak akan bisa masuk lagi ke aplikasi.`}
+        title="Hapus Kata Sandi Khusus"
+        description={`Hapus kata sandi khusus untuk "${deleteTarget?.fullName}"? Anggota ini tetap terdaftar dan dapat masuk memakai kata sandi default kelas.`}
         loading={deleting}
         onConfirm={handleDeleteUser}
         onCancel={() => setDeleteTarget(null)}

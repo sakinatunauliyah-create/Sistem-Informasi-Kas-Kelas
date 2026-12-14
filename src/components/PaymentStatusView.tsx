@@ -20,6 +20,7 @@ import { computeMemberPeriodStatuses, formatDateId, formatRupiah } from '../util
 
 interface PaymentStatusViewProps {
   role: UserRole;
+  currentMemberId?: string;
   settings: ClassSettings;
   periods: DuesPeriod[];
   members: Member[];
@@ -33,6 +34,7 @@ type StatusFilter = 'Semua' | PaymentStatusType;
 
 export function PaymentStatusView({
   role,
+  currentMemberId,
   settings,
   periods,
   members,
@@ -336,14 +338,26 @@ export function PaymentStatusView({
                       </td>
                     </tr>
                   ) : (
-                    filteredStatuses.map((row) => (
-                      <tr key={row.memberId} className="hover:bg-slate-50/70 transition-colors">
-                        <td className="py-3 px-5 font-mono tabular-nums font-medium text-blue-700 whitespace-nowrap">
-                          {row.memberNumber}
-                        </td>
-                        <td className="py-3 px-4 font-medium text-slate-900 whitespace-nowrap">
-                          {row.fullName}
-                        </td>
+                    filteredStatuses.map((row) => {
+                      const isMe = Boolean(currentMemberId && row.memberId === currentMemberId);
+                      return (
+                        <tr
+                          key={row.memberId}
+                          className={`transition-colors ${
+                            isMe ? 'bg-blue-50/60 hover:bg-blue-50' : 'hover:bg-slate-50/70'
+                          }`}
+                        >
+                          <td className="py-3 px-5 font-mono tabular-nums font-medium text-blue-700 whitespace-nowrap">
+                            {row.memberNumber}
+                          </td>
+                          <td className="py-3 px-4 font-medium text-slate-900 whitespace-nowrap">
+                            {row.fullName}
+                            {isMe && (
+                              <span className="ml-2 text-xs font-semibold text-blue-700">
+                                · Anda
+                              </span>
+                            )}
+                          </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
                           {formatRupiah(row.targetAmount)}
                         </td>
@@ -393,7 +407,8 @@ export function PaymentStatusView({
                           </td>
                         )}
                       </tr>
-                    ))
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -438,13 +453,25 @@ export function PaymentStatusView({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-sm">
-                  {multiPeriodArrears.map((row) => (
-                    <tr key={row.memberId} className="hover:bg-slate-50/70 transition-colors">
+                  {multiPeriodArrears.map((row) => {
+                    const isMe = Boolean(currentMemberId && row.memberId === currentMemberId);
+                    return (
+                    <tr
+                      key={row.memberId}
+                      className={`transition-colors ${
+                        isMe ? 'bg-blue-50/60 hover:bg-blue-50' : 'hover:bg-slate-50/70'
+                      }`}
+                    >
                       <td className="py-3 px-5 font-mono tabular-nums font-medium text-blue-700 whitespace-nowrap">
                         {row.memberNumber}
                       </td>
                       <td className="py-3 px-4 font-medium text-slate-900 whitespace-nowrap">
                         {row.fullName}
+                        {isMe && (
+                          <span className="ml-2 text-xs font-semibold text-blue-700">
+                            · Anda
+                          </span>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
                         {formatRupiah(row.totalTarget)}
@@ -492,7 +519,8 @@ export function PaymentStatusView({
                         </td>
                       )}
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

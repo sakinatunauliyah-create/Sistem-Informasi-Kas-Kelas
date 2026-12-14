@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { AccountSettingsView } from './components/AccountSettingsView';
 import { DashboardView } from './components/DashboardView';
 import { DuesSettingsView } from './components/DuesSettingsView';
+import { LandingPage } from './components/LandingPage';
 import { LoginPage } from './components/LoginPage';
 import { MembersView } from './components/MembersView';
 import { PaymentsView, type PaymentPrefill } from './components/PaymentsView';
@@ -23,6 +24,7 @@ export default function App() {
   const [token, setToken] = useState<string | null>(null);
   const [appState, setAppState] = useState<AppStatePayload | null>(null);
   const [loadingState, setLoadingState] = useState(false);
+  const [showLoginScreen, setShowLoginScreen] = useState(false);
   const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
   const [paymentPrefill, setPaymentPrefill] = useState<PaymentPrefill | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -44,7 +46,12 @@ export default function App() {
       const status = await apiRequest<AuthStatusResponse>('/api/auth/status');
       setAuthStatus(status);
     } catch {
-      setAuthStatus({ needsBootstrap: false, hasEnvPasscode: false });
+      setAuthStatus({
+        needsBootstrap: false,
+        hasEnvPasscode: false,
+        hasDefaultMemberPassword: false,
+        roster: { className: '', academicYear: '', bendaharaNames: [], memberCount: 0 },
+      });
     }
   }, []);
 
@@ -78,7 +85,16 @@ export default function App() {
   function handleLoginSuccess(newToken: string, user: UserPublic) {
     setToken(newToken);
     setActiveSection('dashboard');
-    setAuthStatus({ needsBootstrap: false, hasEnvPasscode: false });
+    setAuthStatus((prev) =>
+      prev
+        ? { ...prev, needsBootstrap: false }
+        : {
+            needsBootstrap: false,
+            hasEnvPasscode: false,
+            hasDefaultMemberPassword: true,
+            roster: { className: '', academicYear: '', bendaharaNames: [], memberCount: 0 },
+          }
+    );
     addToast('success', `Selamat datang, ${user.fullName}.`);
     void fetchAppState(newToken);
   }
@@ -86,6 +102,7 @@ export default function App() {
   function handleLogout() {
     setToken(null);
     setAppState(null);
+    setShowLoginScreen(false);
     setActiveSection('dashboard');
     void fetchAuthStatus();
   }
@@ -115,7 +132,19 @@ export default function App() {
     return (
       <>
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
-        <LoginPage authStatus={authStatus} onSuccess={handleLoginSuccess} />
+        {showLoginScreen ? (
+          <LoginPage
+            authStatus={authStatus}
+            onSuccess={handleLoginSuccess}
+            onBackToHome={() => setShowLoginScreen(false)}
+          />
+        ) : (
+          <LandingPage
+            roster={authStatus.roster}
+            needsBootstrap={authStatus.needsBootstrap}
+            onEnterLogin={() => setShowLoginScreen(true)}
+          />
+        )}
       </>
     );
   }
@@ -143,6 +172,7 @@ export default function App() {
       >
         {activeSection === 'dashboard' && (
           <DashboardView
+            user={appState.user}
             role={appState.user.role}
             settings={appState.settings}
             periods={appState.periods}
@@ -157,6 +187,10 @@ export default function App() {
             role={appState.user.role}
             token={token}
             members={appState.members}
+            bendaharaMemberIds={
+              appState.settings.bendaharaMemberIds ||
+              (appState.settings.bendaharaMemberId ? [appState.settings.bendaharaMemberId] : [])
+            }
             onRefresh={handleRefresh}
             onToast={addToast}
           />
@@ -204,6 +238,7 @@ export default function App() {
         {activeSection === 'status' && (
           <PaymentStatusView
             role={appState.user.role}
+            currentMemberId={appState.user.memberId}
             settings={appState.settings}
             periods={appState.periods}
             members={appState.members}
@@ -237,6 +272,9 @@ export default function App() {
           <AccountSettingsView
             user={appState.user}
             users={appState.users}
+            members={appState.members}
+            settings={appState.settings}
+            hasDefaultMemberPassword={appState.hasDefaultMemberPassword}
             token={token}
             onUserUpdated={(updatedUser) =>
               setAppState((prev) => (prev ? { ...prev, user: updatedUser } : prev))

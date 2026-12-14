@@ -17,6 +17,7 @@ import type {
   Member,
   NavSection,
   Transaction,
+  UserPublic,
   UserRole,
 } from '../types';
 import {
@@ -27,6 +28,7 @@ import {
 } from '../utils/format';
 
 interface DashboardViewProps {
+  user: UserPublic;
   role: UserRole;
   settings: ClassSettings;
   periods: DuesPeriod[];
@@ -36,6 +38,7 @@ interface DashboardViewProps {
 }
 
 export function DashboardView({
+  user,
   role,
   settings,
   periods,
@@ -68,8 +71,52 @@ export function DashboardView({
 
   const recentTransactions = transactions.slice(0, 7);
 
+  const myPeriodStatus = user.memberId
+    ? statuses.find((s) => s.memberId === user.memberId)
+    : undefined;
+
   return (
     <div className="space-y-6">
+      {/* Personal Member Status Banner (when logged in as Anggota) */}
+      {role === 'anggota' && myPeriodStatus && (
+        <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <p className="text-xs font-semibold text-blue-800">
+              Status Iuran Anda · {activePeriod?.label || '-'}
+            </p>
+            <p className="mt-1 text-base font-bold text-slate-900">
+              {myPeriodStatus.memberNumber} - {myPeriodStatus.fullName} ·{' '}
+              <span
+                className={
+                  myPeriodStatus.status === 'Lunas'
+                    ? 'text-emerald-700'
+                    : myPeriodStatus.status === 'Belum Lunas'
+                    ? 'text-amber-700'
+                    : 'text-red-700'
+                }
+              >
+                {myPeriodStatus.status}
+              </span>
+            </p>
+            <p className="mt-1 text-xs text-slate-600 tabular-nums">
+              Sudah dibayar: <strong className="font-mono text-slate-900">{formatRupiah(myPeriodStatus.paidAmount)}</strong> dari{' '}
+              <span className="font-mono">{formatRupiah(myPeriodStatus.targetAmount)}</span>
+              {myPeriodStatus.remainingAmount > 0
+                ? ` · Sisa kewajiban: ${formatRupiah(myPeriodStatus.remainingAmount)}`
+                : ''}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('status')}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-white border border-blue-200 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            <span>Lihat Riwayat Tunggakan</span>
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Top Hero Header & Quick Bendahara Actions */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>

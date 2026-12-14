@@ -21,6 +21,7 @@ interface StoredUser {
   username: string;
   fullName: string;
   role: UserRole;
+  memberId?: string;
   passwordHash: string;
   createdAt: string;
 }
@@ -31,6 +32,7 @@ interface KasinDatabase {
   members: Member[];
   transactions: Transaction[];
   users: StoredUser[];
+  defaultMemberPasswordHash?: string;
 }
 
 interface TokenPayload {
@@ -38,6 +40,8 @@ interface TokenPayload {
   username: string;
   fullName: string;
   role: UserRole;
+  memberId?: string;
+  memberNumber?: string;
   exp: number;
 }
 
@@ -121,12 +125,80 @@ function verifyToken(token: string): TokenPayload | null {
   }
 }
 
+function normalizeName(value: string): string {
+  return value.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function findMemberByNis(members: Member[], input: string): Member | undefined {
+  const raw = input.trim().toLowerCase();
+  if (!raw) return undefined;
+
+  const exact = members.find((m) => m.memberNumber.trim().toLowerCase() === raw);
+  if (exact) return exact;
+
+  if (/^\d+$/.test(raw)) {
+    const targetNum = Number.parseInt(raw, 10);
+    const numericMatches = members.filter((m) => {
+      const numStr = m.memberNumber.trim();
+      return /^\d+$/.test(numStr) && Number.parseInt(numStr, 10) === targetNum;
+    });
+    if (numericMatches.length === 1) {
+      return numericMatches[0];
+    }
+  }
+
+  return undefined;
+}
+
+function resolveDefaultBendaharaIds(members: Member[]): string[] {
+  const laila = members.find((m) => normalizeName(m.fullName) === 'laila nurhaliza');
+  const nadia = members.find((m) => normalizeName(m.fullName) === 'nadia azzahra');
+  const resolved = [laila?.id, nadia?.id].filter((id): id is string => Boolean(id));
+  if (resolved.length === 2) return resolved;
+
+  for (const m of members) {
+    if (!resolved.includes(m.id)) {
+      resolved.push(m.id);
+    }
+    if (resolved.length >= 2) break;
+  }
+  return resolved;
+}
+
+function getActiveBendaharaIds(database: KasinDatabase): string[] {
+  const raw = Array.isArray(database.settings.bendaharaMemberIds)
+    ? database.settings.bendaharaMemberIds
+    : database.settings.bendaharaMemberId
+    ? [database.settings.bendaharaMemberId]
+    : [];
+
+  const uniqueValid: string[] = [];
+  for (const id of raw) {
+    if (
+      typeof id === 'string' &&
+      !uniqueValid.includes(id) &&
+      database.members.some((m) => m.id === id)
+    ) {
+      uniqueValid.push(id);
+    }
+    if (uniqueValid.length >= 2) break;
+  }
+
+  if (uniqueValid.length > 0) return uniqueValid;
+  return resolveDefaultBendaharaIds(database.members);
+}
+
 function toPublicUser(user: StoredUser): UserPublic {
+  const linkedMember = user.memberId
+    ? db.members.find((m) => m.id === user.memberId)
+    : undefined;
   return {
     id: user.id,
     username: user.username,
-    fullName: user.fullName,
+    fullName: linkedMember ? linkedMember.fullName : user.fullName,
     role: user.role,
+    memberId: user.memberId,
+    memberNumber: linkedMember?.memberNumber,
     createdAt: user.createdAt,
   };
 }
@@ -333,6 +405,8 @@ function buildSeedDatabase(): KasinDatabase {
       duesAmount: 10000,
       billingCycle: 'bulanan',
       activePeriodId: 'per-2026-12',
+      bendaharaMemberId: 'mem-012',
+      bendaharaMemberIds: ['mem-012', 'mem-014'],
     },
     periods,
     members,
@@ -351,7 +425,14 @@ function loadDatabase(): KasinDatabase {
     return seeded;
   }
   const raw = fs.readFileSync(DB_FILE, 'utf8');
-  return JSON.parse(raw) as KasinDatabase;
+  const parsed = JSON.parse(raw) as KasinDatabase;
+  if (parsed.members.length > 0 && !Array.isArray(parsed.settings.bendaharaMemberIds)) {
+    const defaultIds = resolveDefaultBendaharaIds(parsed.members);
+    parsed.settings.bendaharaMemberIds = defaultIds;
+    parsed.settings.bendaharaMemberId = defaultIds[0];
+    saveDatabase(parsed);
+  }
+  return parsed;
 }
 
 function saveDatabase(db: KasinDatabase): void {
@@ -401,6 +482,27 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
     res.status(401).json({ error: 'Sesi telah berakhir. Silakan masuk kembali.' });
     return;
   }
+
+  // Ensure the logged-in member/bendahara is still registered in the app
+  if (payload.memberId) {
+    const stillMember = db.members.some((m) => m.id === payload.memberId);
+    if (!stillMember) {
+      res.status(401).json({
+        error: 'Akun anggota tidak lagi terdaftar di kelas ini.',
+      });
+      return;
+    }
+    if (
+      payload.role === 'bendahara' &&
+      !getActiveBendaharaIds(db).includes(payload.memberId)
+    ) {
+      res.status(401).json({
+        error: 'Jabatan Bendahara telah dialihkan. Silakan masuk kembali.',
+      });
+      return;
+    }
+  }
+
   req.auth = payload;
   next();
 }
@@ -415,6 +517,20 @@ function requireBendahara(req: AuthenticatedRequest, res: Response, next: NextFu
   next();
 }
 
+function buildPublicRoster() {
+  const activeIds = getActiveBendaharaIds(db);
+  const bendaharaNames = activeIds
+    .map((id) => db.members.find((m) => m.id === id)?.fullName)
+    .filter((name): name is string => Boolean(name));
+
+  return {
+    className: db.settings.className,
+    academicYear: db.settings.academicYear,
+    bendaharaNames,
+    memberCount: db.members.length,
+  };
+}
+
 async function createApp(): Promise<void> {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
@@ -426,6 +542,8 @@ async function createApp(): Promise<void> {
     res.json({
       needsBootstrap: !envPass.configured && !hasClaimedBendahara,
       hasEnvPasscode: envPass.configured,
+      hasDefaultMemberPassword: Boolean(db.defaultMemberPasswordHash || envPass.anggota),
+      roster: buildPublicRoster(),
     });
   });
 
@@ -440,140 +558,288 @@ async function createApp(): Promise<void> {
     }
 
     const body = req.body as {
+      bendaharaNis?: string;
       bendaharaName?: string;
+      bendaharaMemberId?: string;
       bendaharaPassword?: string;
-      anggotaName?: string;
       anggotaPassword?: string;
     };
 
-    const bendaharaName = (body.bendaharaName || 'Bendahara Kelas').trim();
+    const activeIds = getActiveBendaharaIds(db);
+    const bendaharaMembers = activeIds
+      .map((id) => db.members.find((m) => m.id === id))
+      .filter((m): m is Member => Boolean(m));
+
+    if (bendaharaMembers.length === 0) {
+      res.status(400).json({ error: 'Belum ada Bendahara yang terdaftar di data anggota.' });
+      return;
+    }
+
+    const bendaharaNis = (body.bendaharaNis || '').trim();
+    const matchedByNis = bendaharaNis ? findMemberByNis(bendaharaMembers, bendaharaNis) : undefined;
+    if (bendaharaNis && !matchedByNis) {
+      res.status(401).json({
+        error: 'NIS / Nomor Anggota bukan Bendahara kelas yang terdaftar (Laila Nurhaliza / Nadia Azzahra).',
+      });
+      return;
+    }
+
     const bendaharaPassword = body.bendaharaPassword || '';
-    const anggotaName = (body.anggotaName || 'Anggota Kelas').trim();
     const anggotaPassword = body.anggotaPassword || '';
 
     if (bendaharaPassword.length < 6) {
       res.status(400).json({ error: 'Kata sandi Bendahara minimal 6 karakter.' });
       return;
     }
-    if (anggotaPassword && anggotaPassword.length < 6) {
-      res.status(400).json({ error: 'Kata sandi Anggota minimal 6 karakter.' });
+    if (anggotaPassword.length < 6) {
+      res.status(400).json({ error: 'Kata sandi awal Anggota wajib diisi (minimal 6 karakter).' });
       return;
     }
 
+    db.settings.bendaharaMemberIds = bendaharaMembers.map((m) => m.id);
+    db.settings.bendaharaMemberId = bendaharaMembers[0].id;
+
     const now = new Date().toISOString();
-    const bendaharaUser: StoredUser = {
+    const createdBendaharas: StoredUser[] = bendaharaMembers.map((bm) => ({
       id: `usr-${crypto.randomUUID()}`,
-      username: 'bendahara',
-      fullName: bendaharaName,
+      username: bm.memberNumber,
+      fullName: bm.fullName,
       role: 'bendahara',
+      memberId: bm.id,
       passwordHash: hashPassword(bendaharaPassword),
       createdAt: now,
-    };
+    }));
 
-    const nextUsers: StoredUser[] = [bendaharaUser];
-    if (anggotaPassword.length >= 6) {
-      nextUsers.push({
-        id: `usr-${crypto.randomUUID()}`,
-        username: 'anggota',
-        fullName: anggotaName,
-        role: 'anggota',
-        passwordHash: hashPassword(anggotaPassword),
-        createdAt: now,
-      });
-    }
-
-    db.users.push(...nextUsers);
+    db.users.push(...createdBendaharas);
+    db.defaultMemberPasswordHash = hashPassword(anggotaPassword);
     saveDatabase(db);
 
+    const primaryMember =
+      matchedByNis ||
+      (body.bendaharaMemberId
+        ? bendaharaMembers.find((m) => m.id === body.bendaharaMemberId)
+        : undefined) ||
+      (body.bendaharaName
+        ? bendaharaMembers.find(
+            (m) => normalizeName(m.fullName) === normalizeName(body.bendaharaName || '')
+          )
+        : undefined) ||
+      bendaharaMembers[0];
+    const primaryUser =
+      createdBendaharas.find((u) => u.memberId === primaryMember.id) || createdBendaharas[0];
+
     const payload: TokenPayload = {
-      uid: bendaharaUser.id,
-      username: bendaharaUser.username,
-      fullName: bendaharaUser.fullName,
-      role: bendaharaUser.role,
+      uid: primaryUser.id,
+      username: primaryMember.memberNumber,
+      fullName: primaryMember.fullName,
+      role: 'bendahara',
+      memberId: primaryMember.id,
+      memberNumber: primaryMember.memberNumber,
       exp: Date.now() + 24 * 60 * 60 * 1000,
     };
 
     res.status(201).json({
       token: signToken(payload),
-      user: toPublicUser(bendaharaUser),
+      user: toPublicUser(primaryUser),
+    });
+  });
+
+  const verifyMemberHits = new Map<string, number[]>();
+
+  app.post('/api/auth/verify-member', (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    const nowMs = Date.now();
+    const recent = (verifyMemberHits.get(clientIp) || []).filter((ts) => nowMs - ts < 60_000);
+    if (recent.length >= 30) {
+      res.status(429).json({
+        error: 'Terlalu banyak percobaan pemeriksaan NIS. Tunggu beberapa saat lalu coba lagi.',
+      });
+      return;
+    }
+    recent.push(nowMs);
+    verifyMemberHits.set(clientIp, recent);
+
+    const body = req.body as {
+      memberNumber?: string;
+      identifier?: string;
+      expectedRole?: UserRole;
+    };
+    const rawNis = (body.memberNumber || body.identifier || '').trim();
+    if (!rawNis) {
+      res.status(400).json({ error: 'Masukkan NIS / Nomor Anggota Anda terlebih dahulu.' });
+      return;
+    }
+
+    const member = findMemberByNis(db.members, rawNis);
+    if (!member) {
+      res.status(404).json({
+        error: 'NIS / Nomor Anggota tidak terdaftar di kelas ini. Hanya anggota yang tercatat yang dapat masuk.',
+      });
+      return;
+    }
+
+    const isBendahara = getActiveBendaharaIds(db).includes(member.id);
+    if (body.expectedRole === 'bendahara' && !isBendahara) {
+      res.status(403).json({
+        error: 'NIS / Nomor Anggota tersebut bukan Bendahara aktif kelas. Gunakan Login Anggota di bawah.',
+      });
+      return;
+    }
+
+    res.json({
+      verified: true,
+      memberNumber: member.memberNumber,
+      fullName: member.fullName,
+      isBendahara,
     });
   });
 
   app.post('/api/auth/login', (req: Request, res: Response) => {
-    const body = req.body as { username?: string; password?: string };
-    const username = (body.username || '').trim().toLowerCase();
-    const password = body.password || '';
+    const body = req.body as {
+      role?: UserRole;
+      memberNumber?: string;
+      identifier?: string;
+      username?: string;
+      password?: string;
+    };
 
-    if (!username || !password) {
-      res.status(400).json({ error: 'Username dan kata sandi wajib diisi.' });
+    const password = body.password || '';
+    if (!password) {
+      res.status(400).json({ error: 'Kata sandi wajib diisi.' });
+      return;
+    }
+
+    const rawNis = (body.memberNumber || body.identifier || '').trim();
+    if (!rawNis) {
+      res.status(400).json({ error: 'NIS / Nomor Anggota wajib dimasukkan terlebih dahulu.' });
+      return;
+    }
+
+    const member = findMemberByNis(db.members, rawNis);
+    if (!member) {
+      res.status(401).json({
+        error: 'NIS / Nomor Anggota tidak terdaftar di kelas ini. Hanya anggota yang tercatat yang dapat masuk.',
+      });
       return;
     }
 
     const envPass = hasEnvPasscodes();
-    if (envPass.configured && username === 'bendahara') {
-      if (constantTimeStringMatch(password, envPass.bendahara)) {
+    const isMemberBendahara = getActiveBendaharaIds(db).includes(member.id);
+    const requestedRole: UserRole =
+      body.role === 'bendahara' || (body.username || '').trim().toLowerCase() === 'bendahara'
+        ? 'bendahara'
+        : 'anggota';
+
+    if (requestedRole === 'bendahara') {
+      if (!isMemberBendahara) {
+        res.status(401).json({
+          error: 'NIS / Nomor Anggota ini bukan Bendahara aktif kelas. Gunakan akses Anggota Kelas.',
+        });
+        return;
+      }
+
+      if (envPass.configured) {
+        if (!constantTimeStringMatch(password, envPass.bendahara)) {
+          res.status(401).json({ error: 'Kata sandi Bendahara salah.' });
+          return;
+        }
         const user: UserPublic = {
-          id: 'env-bendahara',
-          username: 'bendahara',
-          fullName: 'Bendahara Kelas',
+          id: `env-bendahara-${member.id}`,
+          username: member.memberNumber,
+          fullName: member.fullName,
           role: 'bendahara',
+          memberId: member.id,
+          memberNumber: member.memberNumber,
           createdAt: new Date().toISOString(),
         };
         const token = signToken({
           uid: user.id,
           username: user.username,
           fullName: user.fullName,
-          role: user.role,
+          role: 'bendahara',
+          memberId: member.id,
+          memberNumber: member.memberNumber,
           exp: Date.now() + 24 * 60 * 60 * 1000,
         });
         res.json({ token, user });
         return;
       }
-      res.status(401).json({ error: 'Username atau kata sandi salah.' });
-      return;
-    }
 
-    if (envPass.anggota && username === 'anggota') {
-      if (constantTimeStringMatch(password, envPass.anggota)) {
-        const user: UserPublic = {
-          id: 'env-anggota',
-          username: 'anggota',
-          fullName: 'Anggota Kelas',
-          role: 'anggota',
-          createdAt: new Date().toISOString(),
-        };
-        const token = signToken({
-          uid: user.id,
-          username: user.username,
-          fullName: user.fullName,
-          role: user.role,
-          exp: Date.now() + 24 * 60 * 60 * 1000,
-        });
-        res.json({ token, user });
+      const bendaharaAccount =
+        db.users.find((u) => u.role === 'bendahara' && u.memberId === member.id) ||
+        db.users.find((u) => u.role === 'bendahara');
+      if (!bendaharaAccount || !verifyPassword(password, bendaharaAccount.passwordHash)) {
+        res.status(401).json({ error: 'Kata sandi Bendahara salah.' });
         return;
       }
-      res.status(401).json({ error: 'Username atau kata sandi salah.' });
+
+      const user: UserPublic = {
+        id: bendaharaAccount.id,
+        username: member.memberNumber,
+        fullName: member.fullName,
+        role: 'bendahara',
+        memberId: member.id,
+        memberNumber: member.memberNumber,
+        createdAt: bendaharaAccount.createdAt,
+      };
+      const token = signToken({
+        uid: bendaharaAccount.id,
+        username: member.memberNumber,
+        fullName: member.fullName,
+        role: 'bendahara',
+        memberId: member.id,
+        memberNumber: member.memberNumber,
+        exp: Date.now() + 24 * 60 * 60 * 1000,
+      });
+      res.json({ token, user });
       return;
     }
 
-    const found = db.users.find((u) => u.username.toLowerCase() === username);
-    if (!found || !verifyPassword(password, found.passwordHash)) {
-      res.status(401).json({ error: 'Username atau kata sandi salah.' });
+    // Anggota login verification
+    const personalAccount = db.users.find(
+      (u) => u.role === 'anggota' && u.memberId === member.id
+    );
+
+    let verified = false;
+    if (personalAccount) {
+      verified = verifyPassword(password, personalAccount.passwordHash);
+    } else if (envPass.anggota) {
+      verified = constantTimeStringMatch(password, envPass.anggota);
+    } else if (db.defaultMemberPasswordHash) {
+      verified = verifyPassword(password, db.defaultMemberPasswordHash);
+    } else {
+      res.status(401).json({
+        error: 'Kata sandi anggota belum diatur. Hubungi Bendahara untuk mengatur kata sandi anggota.',
+      });
       return;
     }
 
+    if (!verified) {
+      res.status(401).json({ error: 'Kata sandi anggota salah.' });
+      return;
+    }
+
+    const uid = personalAccount?.id || `mem-session-${member.id}`;
+    const user: UserPublic = {
+      id: uid,
+      username: member.memberNumber,
+      fullName: member.fullName,
+      role: 'anggota',
+      memberId: member.id,
+      memberNumber: member.memberNumber,
+      createdAt: personalAccount?.createdAt || member.createdAt,
+    };
     const token = signToken({
-      uid: found.id,
-      username: found.username,
-      fullName: found.fullName,
-      role: found.role,
+      uid,
+      username: member.memberNumber,
+      fullName: member.fullName,
+      role: 'anggota',
+      memberId: member.id,
+      memberNumber: member.memberNumber,
       exp: Date.now() + 24 * 60 * 60 * 1000,
     });
 
-    res.json({
-      token,
-      user: toPublicUser(found),
-    });
+    res.json({ token, user });
   });
 
   app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -586,43 +852,113 @@ async function createApp(): Promise<void> {
     }
 
     const body = req.body as { currentPassword?: string; newPassword?: string; fullName?: string };
-    const found = db.users.find((u) => u.id === auth.uid);
-    if (!found) {
-      res.status(404).json({ error: 'Akun tidak ditemukan.' });
+
+    if (auth.role === 'bendahara') {
+      const found =
+        db.users.find((u) => u.role === 'bendahara' && u.memberId === auth.memberId) ||
+        db.users.find((u) => u.id === auth.uid);
+      if (!found) {
+        res.status(404).json({ error: 'Akun Bendahara tidak ditemukan.' });
+        return;
+      }
+      if (body.newPassword) {
+        if (!body.currentPassword || !verifyPassword(body.currentPassword, found.passwordHash)) {
+          res.status(400).json({ error: 'Kata sandi saat ini tidak sesuai.' });
+          return;
+        }
+        if (body.newPassword.length < 6) {
+          res.status(400).json({ error: 'Kata sandi baru minimal 6 karakter.' });
+          return;
+        }
+        found.passwordHash = hashPassword(body.newPassword);
+      }
+      saveDatabase(db);
+      res.json({ user: toPublicUser(found) });
       return;
     }
 
-    if (body.fullName && body.fullName.trim().length > 0) {
-      found.fullName = body.fullName.trim();
+    // Anggota changing their own personal password
+    const member = db.members.find((m) => m.id === auth.memberId);
+    if (!member) {
+      res.status(404).json({ error: 'Data anggota tidak ditemukan.' });
+      return;
     }
 
-    if (body.newPassword) {
-      if (!body.currentPassword || !verifyPassword(body.currentPassword, found.passwordHash)) {
-        res.status(400).json({ error: 'Kata sandi saat ini tidak sesuai.' });
-        return;
-      }
-      if (body.newPassword.length < 6) {
-        res.status(400).json({ error: 'Kata sandi baru minimal 6 karakter.' });
-        return;
-      }
-      found.passwordHash = hashPassword(body.newPassword);
+    if (!body.newPassword || body.newPassword.length < 6) {
+      res.status(400).json({ error: 'Kata sandi baru minimal 6 karakter.' });
+      return;
+    }
+
+    const existingPersonal = db.users.find(
+      (u) => u.role === 'anggota' && u.memberId === member.id
+    );
+    const envPass = hasEnvPasscodes();
+    let currentValid = false;
+    if (existingPersonal) {
+      currentValid = Boolean(body.currentPassword && verifyPassword(body.currentPassword, existingPersonal.passwordHash));
+    } else if (envPass.anggota && body.currentPassword) {
+      currentValid = constantTimeStringMatch(body.currentPassword, envPass.anggota);
+    } else if (db.defaultMemberPasswordHash && body.currentPassword) {
+      currentValid = verifyPassword(body.currentPassword, db.defaultMemberPasswordHash);
+    }
+
+    if (!currentValid) {
+      res.status(400).json({ error: 'Kata sandi saat ini tidak sesuai.' });
+      return;
+    }
+
+    let updatedAccount: StoredUser;
+    if (existingPersonal) {
+      existingPersonal.passwordHash = hashPassword(body.newPassword);
+      existingPersonal.username = member.memberNumber;
+      existingPersonal.fullName = member.fullName;
+      updatedAccount = existingPersonal;
+    } else {
+      updatedAccount = {
+        id: `usr-${crypto.randomUUID()}`,
+        username: member.memberNumber,
+        fullName: member.fullName,
+        role: 'anggota',
+        memberId: member.id,
+        passwordHash: hashPassword(body.newPassword),
+        createdAt: new Date().toISOString(),
+      };
+      db.users.push(updatedAccount);
     }
 
     saveDatabase(db);
-    res.json({ user: toPublicUser(found) });
+    res.json({ user: toPublicUser(updatedAccount) });
+  });
+
+  app.put('/api/auth/default-member-password', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as { password?: string };
+    const password = body.password || '';
+    if (password.length < 6) {
+      res.status(400).json({ error: 'Kata sandi default anggota minimal 6 karakter.' });
+      return;
+    }
+    db.defaultMemberPasswordHash = hashPassword(password);
+    saveDatabase(db);
+    res.json({ ok: true });
   });
 
   // --- Application State (Both Bendahara & Anggota can read) ---
   app.get('/api/state', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const auth = req.auth!;
+    const linkedMember = auth.memberId
+      ? db.members.find((m) => m.id === auth.memberId)
+      : undefined;
     const currentUserRecord = db.users.find((u) => u.id === auth.uid);
+
     const user: UserPublic = currentUserRecord
       ? toPublicUser(currentUserRecord)
       : {
           id: auth.uid,
-          username: auth.username,
-          fullName: auth.fullName,
+          username: linkedMember ? linkedMember.memberNumber : auth.username,
+          fullName: linkedMember ? linkedMember.fullName : auth.fullName,
           role: auth.role,
+          memberId: auth.memberId,
+          memberNumber: linkedMember?.memberNumber || auth.memberNumber,
           createdAt: new Date().toISOString(),
         };
 
@@ -642,6 +978,8 @@ async function createApp(): Promise<void> {
       members: sortedMembers,
       transactions: sortedTransactions,
       users: auth.role === 'bendahara' ? db.users.map(toPublicUser) : undefined,
+      hasDefaultMemberPassword:
+        auth.role === 'bendahara' ? Boolean(db.defaultMemberPasswordHash) : undefined,
     });
   });
 
@@ -746,11 +1084,17 @@ async function createApp(): Promise<void> {
     member.memberNumber = memberNumber;
     member.fullName = fullName;
 
-    // Keep linked dues payment snapshots synchronized
+    // Keep linked dues payment snapshots & user accounts synchronized
     db.transactions.forEach((tx) => {
       if (tx.memberId === id) {
         tx.memberNumber = memberNumber;
         tx.memberName = fullName;
+      }
+    });
+    db.users.forEach((u) => {
+      if (u.memberId === id) {
+        u.username = memberNumber;
+        u.fullName = fullName;
       }
     });
 
@@ -766,7 +1110,15 @@ async function createApp(): Promise<void> {
       return;
     }
 
+    if (getActiveBendaharaIds(db).includes(id)) {
+      res.status(400).json({
+        error: 'Anggota ini sedang menjabat sebagai Bendahara aktif (2 orang) dan tidak dapat dihapus.',
+      });
+      return;
+    }
+
     db.members.splice(index, 1);
+    db.users = db.users.filter((u) => u.memberId !== id);
     saveDatabase(db);
     res.json({ ok: true });
   });
@@ -1178,6 +1530,8 @@ async function createApp(): Promise<void> {
       return;
     }
 
+    const activeBendaharaIds = getActiveBendaharaIds(db);
+
     db.settings = {
       className,
       academicYear,
@@ -1185,6 +1539,8 @@ async function createApp(): Promise<void> {
       duesAmount,
       billingCycle,
       activePeriodId,
+      bendaharaMemberId: activeBendaharaIds[0],
+      bendaharaMemberIds: activeBendaharaIds,
     };
 
     // Update active period's dues target if requested
@@ -1322,45 +1678,37 @@ async function createApp(): Promise<void> {
   // --- User Account Management (Bendahara Only) ---
   app.post('/api/users', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
     const body = req.body as {
-      username?: string;
-      fullName?: string;
-      role?: UserRole;
+      memberId?: string;
       password?: string;
     };
 
-    const username = (body.username || '').trim().toLowerCase();
-    const fullName = (body.fullName || '').trim();
-    const role = body.role;
+    const member = db.members.find((m) => m.id === body.memberId);
+    if (!member) {
+      res.status(404).json({ error: 'Pilih anggota yang terdaftar di Data Anggota.' });
+      return;
+    }
     const password = body.password || '';
-
-    if (!username || !/^[a-z0-9._-]{3,30}$/.test(username)) {
-      res.status(400).json({
-        error: 'Username harus 3-30 karakter (huruf kecil, angka, titik, garis bawah, atau tanda hubung).',
-      });
-      return;
-    }
-    if (!fullName) {
-      res.status(400).json({ error: 'Nama lengkap pengguna wajib diisi.' });
-      return;
-    }
-    if (role !== 'bendahara' && role !== 'anggota') {
-      res.status(400).json({ error: 'Peran pengguna harus Bendahara atau Anggota.' });
-      return;
-    }
     if (password.length < 6) {
       res.status(400).json({ error: 'Kata sandi minimal 6 karakter.' });
       return;
     }
-    if (db.users.some((u) => u.username.toLowerCase() === username)) {
-      res.status(409).json({ error: `Username "${username}" sudah digunakan.` });
+
+    const existing = db.users.find((u) => u.role === 'anggota' && u.memberId === member.id);
+    if (existing) {
+      existing.passwordHash = hashPassword(password);
+      existing.username = member.memberNumber;
+      existing.fullName = member.fullName;
+      saveDatabase(db);
+      res.status(200).json(toPublicUser(existing));
       return;
     }
 
     const newUser: StoredUser = {
       id: `usr-${crypto.randomUUID()}`,
-      username,
-      fullName,
-      role,
+      username: member.memberNumber,
+      fullName: member.fullName,
+      role: 'anggota',
+      memberId: member.id,
       passwordHash: hashPassword(password),
       createdAt: new Date().toISOString(),
     };
@@ -1368,6 +1716,54 @@ async function createApp(): Promise<void> {
     db.users.push(newUser);
     saveDatabase(db);
     res.status(201).json(toPublicUser(newUser));
+  });
+
+  app.put('/api/settings/bendahara', requireAuth, requireBendahara, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as { memberIds?: string[] };
+    const requestedIds = Array.isArray(body.memberIds) ? body.memberIds : [];
+    const uniqueIds = Array.from(new Set(requestedIds.filter((id) => typeof id === 'string' && id)));
+
+    if (uniqueIds.length !== 2) {
+      res.status(400).json({
+        error: 'Bendahara kelas ditetapkan berjumlah tepat 2 orang yang berbeda.',
+      });
+      return;
+    }
+
+    const selectedMembers = uniqueIds
+      .map((id) => db.members.find((m) => m.id === id))
+      .filter((m): m is Member => Boolean(m));
+
+    if (selectedMembers.length !== 2) {
+      res.status(404).json({ error: 'Anggota Bendahara tidak ditemukan di Data Anggota.' });
+      return;
+    }
+
+    db.settings.bendaharaMemberIds = selectedMembers.map((m) => m.id);
+    db.settings.bendaharaMemberId = selectedMembers[0].id;
+
+    // Keep bendahara StoredUser accounts synchronized with the 2 active Bendaharas
+    const fallbackHash = db.users.find((u) => u.role === 'bendahara')?.passwordHash || '';
+    const remainingOtherUsers = db.users.filter((u) => u.role !== 'bendahara');
+    const existingBendaharaUsers = db.users.filter((u) => u.role === 'bendahara');
+
+    const updatedBendaharaUsers: StoredUser[] = selectedMembers.map((m, idx) => {
+      const matched =
+        existingBendaharaUsers.find((u) => u.memberId === m.id) || existingBendaharaUsers[idx];
+      return {
+        id: matched?.id || `usr-${crypto.randomUUID()}`,
+        username: m.memberNumber,
+        fullName: m.fullName,
+        role: 'bendahara',
+        memberId: m.id,
+        passwordHash: matched?.passwordHash || fallbackHash,
+        createdAt: matched?.createdAt || new Date().toISOString(),
+      };
+    });
+
+    db.users = [...updatedBendaharaUsers, ...remainingOtherUsers];
+    saveDatabase(db);
+    res.json({ settings: db.settings, members: selectedMembers });
   });
 
   app.put(
@@ -1408,11 +1804,10 @@ async function createApp(): Promise<void> {
     }
 
     if (target.role === 'bendahara') {
-      const bendaharaCount = db.users.filter((u) => u.role === 'bendahara').length;
-      if (bendaharaCount <= 1) {
-        res.status(400).json({ error: 'Minimal harus ada satu akun Bendahara di dalam sistem.' });
-        return;
-      }
+      res.status(400).json({
+        error: 'Akun Bendahara aktif (2 orang) tidak dapat dihapus.',
+      });
+      return;
     }
 
     db.users = db.users.filter((u) => u.id !== id);

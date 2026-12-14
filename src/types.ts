@@ -5,6 +5,8 @@ export interface UserPublic {
   username: string;
   fullName: string;
   role: UserRole;
+  memberId?: string;
+  memberNumber?: string;
   createdAt: string;
 }
 
@@ -54,6 +56,8 @@ export interface ClassSettings {
   duesAmount: number;
   billingCycle: BillingCycle;
   activePeriodId: string;
+  bendaharaMemberId?: string;
+  bendaharaMemberIds?: string[];
 }
 
 export type PaymentStatusType = 'Lunas' | 'Belum Lunas' | 'Belum Membayar';
@@ -72,9 +76,18 @@ export interface MemberPeriodStatus {
   lastPaymentDate?: string;
 }
 
+export interface PublicLoginRoster {
+  className: string;
+  academicYear: string;
+  bendaharaNames: string[];
+  memberCount: number;
+}
+
 export interface AuthStatusResponse {
   needsBootstrap: boolean;
   hasEnvPasscode: boolean;
+  hasDefaultMemberPassword: boolean;
+  roster: PublicLoginRoster;
 }
 
 export interface AppStatePayload {
@@ -84,6 +97,7 @@ export interface AppStatePayload {
   members: Member[];
   transactions: Transaction[];
   users?: UserPublic[];
+  hasDefaultMemberPassword?: boolean;
 }
 
 export const INCOME_CATEGORIES = [

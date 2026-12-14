@@ -9,6 +9,7 @@ interface MembersViewProps {
   role: UserRole;
   token: string;
   members: Member[];
+  bendaharaMemberIds?: string[];
   onRefresh: () => Promise<void>;
   onToast: (type: 'success' | 'error', message: string) => void;
 }
@@ -17,6 +18,7 @@ export function MembersView({
   role,
   token,
   members,
+  bendaharaMemberIds = [],
   onRefresh,
   onToast,
 }: MembersViewProps) {
@@ -187,7 +189,7 @@ export function MembersView({
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Cari nama lengkap atau nomor anggota..."
+            placeholder="Cari nama lengkap atau NIS / nomor anggota..."
             className="w-full rounded-lg border border-slate-200 bg-slate-50/60 pl-10 pr-4 py-2 text-sm text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
           />
         </div>
@@ -200,8 +202,9 @@ export function MembersView({
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50/80 text-xs font-semibold text-slate-600">
                 <th className="py-3.5 px-5 w-20">No.</th>
-                <th className="py-3.5 px-4 w-36">Nomor Anggota</th>
+                <th className="py-3.5 px-4 w-44">NIS / Nomor Anggota</th>
                 <th className="py-3.5 px-4">Nama Lengkap</th>
+                <th className="py-3.5 px-4 w-40">Peran</th>
                 <th className="py-3.5 px-4 w-40">Terdaftar</th>
                 {role === 'bendahara' && <th className="py-3.5 px-5 text-right w-32">Aksi</th>}
               </tr>
@@ -210,7 +213,7 @@ export function MembersView({
               {filtered.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={role === 'bendahara' ? 5 : 4}
+                    colSpan={role === 'bendahara' ? 6 : 5}
                     className="py-12 px-5 text-center"
                   >
                     <Users className="h-8 w-8 text-slate-300 mx-auto mb-2" />
@@ -220,42 +223,57 @@ export function MembersView({
                   </td>
                 </tr>
               ) : (
-                filtered.map((member, index) => (
-                  <tr key={member.id} className="hover:bg-slate-50/70 transition-colors">
-                    <td className="py-3 px-5 text-slate-500 tabular-nums">{index + 1}</td>
-                    <td className="py-3 px-4 font-mono tabular-nums font-medium text-blue-700">
-                      {member.memberNumber}
-                    </td>
-                    <td className="py-3 px-4 font-medium text-slate-900">{member.fullName}</td>
-                    <td className="py-3 px-4 text-slate-500 tabular-nums whitespace-nowrap">
-                      {formatDateId(member.createdAt.slice(0, 10))}
-                    </td>
-                    {role === 'bendahara' && (
-                      <td className="py-3 px-5 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(member)}
-                            className="p-2 text-slate-500 hover:text-blue-700 hover:bg-blue-50 rounded-lg transition-colors"
-                            title="Ubah anggota"
-                            aria-label={`Ubah ${member.fullName}`}
-                          >
-                            <Pencil className="h-4 w-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setDeleteTarget(member)}
-                            className="p-2 text-slate-500 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors"
-                            title="Hapus anggota"
-                            aria-label={`Hapus ${member.fullName}`}
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </button>
-                        </div>
+                filtered.map((member, index) => {
+                  const isBendaharaMember = bendaharaMemberIds.includes(member.id);
+                  return (
+                    <tr key={member.id} className="hover:bg-slate-50/70 transition-colors">
+                      <td className="py-3 px-5 text-slate-500 tabular-nums">{index + 1}</td>
+                      <td className="py-3 px-4 font-mono tabular-nums font-medium text-blue-700">
+                        {member.memberNumber}
                       </td>
-                    )}
-                  </tr>
-                ))
+                      <td className="py-3 px-4 font-medium text-slate-900">{member.fullName}</td>
+                      <td className="py-3 px-4 whitespace-nowrap text-xs">
+                        {isBendaharaMember ? (
+                          <span className="font-semibold text-blue-700">Bendahara Kelas</span>
+                        ) : (
+                          <span className="text-slate-600">Anggota</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-slate-500 tabular-nums whitespace-nowrap">
+                        {formatDateId(member.createdAt.slice(0, 10))}
+                      </td>
+                      {role === 'bendahara' && (
+                        <td className="py-3 px-5 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(member)}
+                              className="p-2 text-slate-500 hover:text-blue-700 hover:bg-blue-50 rounded-lg transition-colors"
+                              title="Ubah anggota"
+                              aria-label={`Ubah ${member.fullName}`}
+                            >
+                              <Pencil className="h-4 w-4" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBendaharaMember}
+                              onClick={() => setDeleteTarget(member)}
+                              className="p-2 text-slate-500 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-30 disabled:pointer-events-none"
+                              title={
+                                isBendaharaMember
+                                  ? 'Bendahara aktif tidak dapat dihapus'
+                                  : 'Hapus anggota'
+                              }
+                              aria-label={`Hapus ${member.fullName}`}
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          </div>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -287,7 +305,7 @@ export function MembersView({
             <form onSubmit={handleSave} className="mt-5 space-y-4">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Nomor Anggota
+                  NIS / Nomor Anggota
                 </label>
                 <input
                   type="text"
@@ -295,7 +313,7 @@ export function MembersView({
                   value={memberNumber}
                   onChange={(e) => setMemberNumber(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-                  placeholder="Contoh: 016"
+                  placeholder="Contoh: 016 atau NIS siswa"
                 />
               </div>
 
