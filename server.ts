@@ -533,6 +533,7 @@ function buildPublicRoster() {
 
 async function createApp(): Promise<void> {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
   // --- Auth Status & First-Run Setup ---

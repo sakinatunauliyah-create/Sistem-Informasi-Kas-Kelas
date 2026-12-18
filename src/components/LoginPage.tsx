@@ -263,6 +263,9 @@ export function LoginPage({ authStatus, onSuccess, onBackToHome }: LoginPageProp
                     <input
                       type="text"
                       required
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       value={bootstrapBendaharaNis}
                       onChange={(e) => setBootstrapBendaharaNis(e.target.value)}
                       className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
@@ -277,6 +280,9 @@ export function LoginPage({ authStatus, onSuccess, onBackToHome }: LoginPageProp
                       type={showBootstrapPassword ? 'text' : 'password'}
                       required
                       minLength={6}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       value={bendaharaPassword}
                       onChange={(e) => setBendaharaPassword(e.target.value)}
                       className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
@@ -300,6 +306,9 @@ export function LoginPage({ authStatus, onSuccess, onBackToHome }: LoginPageProp
                       type={showBootstrapPassword ? 'text' : 'password'}
                       required
                       minLength={6}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       value={anggotaPassword}
                       onChange={(e) => setAnggotaPassword(e.target.value)}
                       className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
@@ -375,6 +384,9 @@ export function LoginPage({ authStatus, onSuccess, onBackToHome }: LoginPageProp
                             id="login-bendahara-nis"
                             type="text"
                             required
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
                             value={bendaharaNis}
                             onChange={(e) => setBendaharaNis(e.target.value)}
                             placeholder="Masukkan NIS Bendahara"
@@ -433,6 +445,9 @@ export function LoginPage({ authStatus, onSuccess, onBackToHome }: LoginPageProp
                             type={showBendaharaPass ? 'text' : 'password'}
                             required
                             autoFocus
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
                             value={bendaharaLoginPassword}
                             onChange={(e) => setBendaharaLoginPassword(e.target.value)}
                             placeholder="Masukkan kata sandi Bendahara"
@@ -500,6 +515,9 @@ export function LoginPage({ authStatus, onSuccess, onBackToHome }: LoginPageProp
                             id="login-anggota-nis"
                             type="text"
                             required
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
                             value={anggotaNis}
                             onChange={(e) => setAnggotaNis(e.target.value)}
                             placeholder="Masukkan NIS / Nomor Anggota"
@@ -558,6 +576,9 @@ export function LoginPage({ authStatus, onSuccess, onBackToHome }: LoginPageProp
                             type={showAnggotaPass ? 'text' : 'password'}
                             required
                             autoFocus
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
                             value={anggotaLoginPassword}
                             onChange={(e) => setAnggotaLoginPassword(e.target.value)}
                             placeholder="Masukkan kata sandi Anggota"
